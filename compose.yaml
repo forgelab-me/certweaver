@@ -1,0 +1,71 @@
+# certweaver + a read-only Docker API proxy.
+#
+#   cp .env.example .env              # then edit it, including the two secrets
+#   cp /path/to/your-ca-root.crt ca.crt  # and set CA_CERT_FILE=./ca.crt in .env
+#   docker compose up -d
+#
+# Secrets: by default ADCS_PASSWORD and INFISICAL_CLIENT_SECRET are read from .env. To keep them in
+# files instead (Docker secrets, recommended), create ./secrets/adcs_password and
+# ./secrets/infisical_client_secret, remove the two lines from .env, and add compose.secrets.yaml:
+#   docker compose -f compose.yaml -f compose.secrets.yaml up -d
+#
+# Try the whole chain first with the sample application:
+#   docker compose --profile example up -d whoami
+#   docker compose run --rm certweaver -check -v     # CA login and template, issues nothing
+#   docker compose run --rm -e DRY_RUN=true certweaver -once
+services:
+  # Not needed when certweaver runs from Git only (DOCKER_ENABLED=false): remove this service and
+  # the DOCKER_HOST / depends_on lines below.
+  #
+  # The only container that touches docker.sock, and it exposes nothing but the
+  # container list and the event stream. (Mounting docker.sock with :ro does NOT
+  # make the API read-only: it only stops the socket file from being replaced.)
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      EVENTS: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+
+  certweaver:
+    image: ghcr.io/forgelab-me/certweaver:latest
+    restart: unless-stopped
+    depends_on: [socket-proxy]
+    env_file: .env
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+      ADCS_CA_BUNDLE: /etc/certweaver/ca.crt
+      # Git source (optional), see docs/git-source.md. GIT_REPOS and DOMAINS can also live in .env.
+      # GIT_KNOWN_HOSTS_FILE: /etc/certweaver/known_hosts
+    volumes:
+      - certweaver-data:/data
+      # - ./git_known_hosts:/etc/certweaver/known_hosts:ro   # Git source: required for SSH remotes
+      # Your CA certificate (PEM), to trust the HTTPS of /certsrv. Defaults to a self-signed
+      # placeholder: set CA_CERT_FILE=./ca.crt in .env to use your own.
+      - ${CA_CERT_FILE:-./examples/ca.example.crt}:/etc/certweaver/ca.crt:ro
+    networks: [docker-api, default] # default = outbound access to the CA and to Infisical
+
+  # Sample application asking for a certificate. Not started unless you ask for
+  # the "example" profile.
+  whoami:
+    image: traefik/whoami
+    profiles: [example]
+    labels:
+      certweaver.enable: "true"
+      certweaver.cn: "whoami.example.lan"
+      certweaver.san: "whoami.example.lan,whoami"
+      # Optional: override the defaults from .env
+      # certweaver.template: "WebServer"
+      # certweaver.application: "<Cert Manager application UUID>"
+      # certweaver.key: "rsa2048"   # rsa2048 (default) | rsa3072 | ecdsa-p256
+
+networks:
+  docker-api:
+    internal: true # no outbound access: the proxy cannot talk to the Internet
+
+volumes:
+  certweaver-data:

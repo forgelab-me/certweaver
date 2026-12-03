@@ -1,0 +1,269 @@
+// Package reconcile compares the certificates wanted (Docker labels, compose files read from
+// Git) with those already issued (state) and issues or renews what is missing.
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/forgelab-me/certweaver/internal/adcs"
+	"github.com/forgelab-me/certweaver/internal/dockerwatch"
+	"github.com/forgelab-me/certweaver/internal/infisical"
+	"github.com/forgelab-me/certweaver/internal/labels"
+	"github.com/forgelab-me/certweaver/internal/pki"
+	"github.com/forgelab-me/certweaver/internal/state"
+)
+
+type Lister interface {
+	ListLabeled(ctx context.Context) ([]dockerwatch.Container, error)
+}
+
+// Want is one certificate asked for by a source (a container, a compose file in Git...).
+type Want struct {
+	Origin string // human readable, for the logs: container name, repo:path#service
+	Spec   labels.Spec
+}
+
+// Source yields the certificates wanted. Defaults (template, application) are applied by the
+// reconciler.
+type Source interface {
+	Name() string
+	Wanted(ctx context.Context) ([]Want, error)
+}
+
+type Enroller interface {
+	Enroll(ctx context.Context, csrPEM []byte, template string) (*adcs.Result, error)
+}
+
+type Importer interface {
+	ImportCertificate(ctx context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error)
+}
+
+type Reconciler struct {
+	Lister   Lister   // running containers carrying labels (optional)
+	Sources  []Source // additional sources, e.g. compose files read from Git
+	Enroller Enroller
+	Importer Importer
+	State    *state.Store
+	Log      *slog.Logger
+
+	// Domains restricts the names deduced from Traefik rules of containers (and compose files)
+	// that do not say certweaver.enable. Empty: nothing is deduced without certweaver.enable.
+	Domains []string
+
+	DefaultTemplate    string
+	DefaultApplication string
+	RenewBefore        time.Duration
+	RetryAfter         time.Duration
+	DryRun             bool
+	Now                func() time.Time // replaceable in tests
+
+	mu       sync.Mutex
+	lastFail map[string]time.Time
+}
+
+type desired struct {
+	spec   labels.Spec
+	origin string
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// Run does one full pass. An error on one certificate does not prevent the others.
+func (r *Reconciler) Run(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastFail == nil {
+		r.lastFail = map[string]time.Time{}
+	}
+
+	var errs []error
+	var wants []Want
+	if r.Lister != nil {
+		containers, err := r.Lister.ListLabeled(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("docker: %w", err))
+		} else {
+			wants = append(wants, r.dockerWants(containers)...)
+		}
+	}
+	for _, src := range r.Sources {
+		w, err := src.Wanted(ctx)
+		if err != nil {
+			r.Log.Error("source unavailable", "source", src.Name(), "err", err)
+			errs = append(errs, fmt.Errorf("%s: %w", src.Name(), err))
+		}
+		wants = append(wants, w...) // a source may return what it knows along with an error
+	}
+	if len(wants) == 0 && len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	wanted := r.collect(wants)
+
+	keys := make([]string, 0, len(wanted))
+	for k := range wanted {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	now := r.now()
+	for _, key := range keys {
+		d := wanted[key]
+		log := r.Log.With("cn", d.spec.CN, "origin", d.origin)
+
+		reason, need := r.needsIssue(key, d.spec, now)
+		if !need {
+			log.Debug("certificate up to date")
+			continue
+		}
+		if t, failed := r.lastFail[key]; failed && now.Sub(t) < r.RetryAfter {
+			log.Debug("recent failure, retrying later", "retry_in", r.RetryAfter-now.Sub(t))
+			continue
+		}
+		if r.DryRun {
+			log.Info("dry-run: a certificate is needed, no call made", "reason", reason,
+				"template", d.spec.Template, "application", d.spec.Application)
+			continue
+		}
+		log.Info("issuing certificate", "reason", reason, "template", d.spec.Template)
+		if err := r.issue(ctx, key, d.spec, log); err != nil {
+			r.lastFail[key] = now
+			log.Error("issuance failed", "err", err)
+			errs = append(errs, fmt.Errorf("%s: %w", d.spec.CN, err))
+			continue
+		}
+		delete(r.lastFail, key)
+	}
+	return errors.Join(errs...)
+}
+
+// dockerWants turns the labelled containers into wants (one certificate per container, the CN
+// plus its SANs).
+func (r *Reconciler) dockerWants(containers []dockerwatch.Container) []Want {
+	sort.Slice(containers, func(i, j int) bool { return containers[i].Name < containers[j].Name })
+	var out []Want
+	for _, c := range containers {
+		_, hasEnable := c.Labels[labels.LabelEnable]
+		if !hasEnable || strings.TrimSpace(c.Labels[labels.LabelCN]) == "" {
+			// No certweaver.cn (or no certweaver.enable at all): the names come from the Traefik
+			// Host(...) rules, one certificate per name, as for compose files read from Git.
+			specs, notes := labels.Specs(c.Labels, labels.Options{Domains: r.Domains})
+			for _, n := range notes {
+				r.Log.Warn("container labels", "container", c.Name, "note", n)
+			}
+			if len(specs) == 0 && hasEnable && !strings.EqualFold(strings.TrimSpace(c.Labels[labels.LabelEnable]), "false") {
+				r.Log.Error("certweaver.enable without certweaver.cn and without a usable Traefik Host() rule, container ignored",
+					"container", c.Name)
+			}
+			for _, s := range specs {
+				out = append(out, Want{Origin: "container " + c.Name, Spec: s})
+			}
+			continue
+		}
+		spec, enabled, err := labels.Parse(c.Labels)
+		if !enabled {
+			continue
+		}
+		if err != nil {
+			r.Log.Error("invalid labels, container ignored", "container", c.Name, "err", err)
+			continue
+		}
+		out = append(out, Want{Origin: "container " + c.Name, Spec: spec})
+	}
+	return out
+}
+
+// collect applies the defaults and merges the wants by CN.
+func (r *Reconciler) collect(wants []Want) map[string]desired {
+	out := map[string]desired{}
+	for _, w := range wants {
+		spec := w.Spec
+		if spec.Template == "" {
+			spec.Template = r.DefaultTemplate
+		}
+		if spec.Application == "" {
+			spec.Application = r.DefaultApplication
+		}
+		if spec.Template == "" {
+			r.Log.Error("no template (certweaver.template label or ADCS_TEMPLATE), ignored",
+				"origin", w.Origin, "cn", spec.CN)
+			continue
+		}
+		key := spec.Key()
+		if prev, dup := out[key]; dup {
+			if prev.spec.Hash() != spec.Hash() {
+				r.Log.Warn("same CN with different parameters, the first one wins",
+					"cn", spec.CN, "kept", prev.origin, "ignored", w.Origin)
+			}
+			continue
+		}
+		out[key] = desired{spec: spec, origin: w.Origin}
+	}
+	return out
+}
+
+func (r *Reconciler) needsIssue(key string, spec labels.Spec, now time.Time) (string, bool) {
+	e, ok := r.State.Get(key)
+	switch {
+	case !ok:
+		return "new certificate", true
+	case e.SpecHash != spec.Hash():
+		return "parameters changed", true
+	case e.NotAfter.Sub(now) < r.RenewBefore:
+		return fmt.Sprintf("expires on %s", e.NotAfter.Format("2006-01-02")), true
+	}
+	return "", false
+}
+
+func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, log *slog.Logger) error {
+	keyPEM, csrPEM, err := pki.Generate(pki.Request{
+		CommonName: spec.CN, DNSNames: spec.DNSNames, IPs: spec.IPs, KeyType: spec.KeyType,
+	})
+	if err != nil {
+		return err
+	}
+	res, err := r.Enroller.Enroll(ctx, csrPEM, spec.Template)
+	if err != nil {
+		return fmt.Errorf("ADCS enrollment: %w", err)
+	}
+	for _, w := range res.Warnings {
+		log.Warn("ADCS warning", "msg", w)
+	}
+	imp, err := r.Importer.ImportCertificate(ctx, infisical.ImportRequest{
+		CertificatePEM: res.CertPEM,
+		PrivateKeyPEM:  string(keyPEM),
+		ChainPEM:       res.ChainPEM,
+		FriendlyName:   spec.CN,
+		ApplicationID:  spec.Application,
+	})
+	if err != nil {
+		return err
+	}
+
+	if old, ok := r.State.Get(key); ok && old.CertificateID != "" {
+		log.Info("the previous certificate is still in Cert Manager, delete it if you no longer need it",
+			"old_certificate_id", old.CertificateID)
+	}
+	entry := state.Entry{
+		SpecHash: spec.Hash(), CertificateID: imp.CertificateID, Serial: res.Serial,
+		NotAfter: res.NotAfter, IssuedAt: r.now(),
+	}
+	if err := r.State.Put(key, entry); err != nil {
+		// The certificate is already in Infisical: report it, the next pass will issue a new one.
+		return fmt.Errorf("saving the state: %w", err)
+	}
+	log.Info("certificate issued and imported", "certificate_id", imp.CertificateID,
+		"not_after", res.NotAfter.Format(time.RFC3339), "serial", res.Serial)
+	return nil
+}

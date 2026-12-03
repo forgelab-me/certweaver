@@ -1,0 +1,88 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=edge,branch=main
+            type=ref,event=pr
+
+      - name: Build (and push, except for pull requests)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke:
+    # Builds the image for the runner architecture and checks that it starts and
+    # reports the expected pass in dry-run mode, without any CA or Infisical.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: certweaver:ci
+          build-args: VERSION=ci
+          cache-from: type=gha
+      - name: Version
+        run: docker run --rm certweaver:ci -version
+      - name: Dry run against a labelled container
+        run: |
+          docker run -d --name labelled \
+            --label certweaver.enable=true \
+            --label certweaver.cn=ci.example.lan \
+            --label certweaver.san=ci.example.lan,ci \
+            busybox sleep 120
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            --user root \
+            -e DRY_RUN=true -e ADCS_TEMPLATE=WebServer -e STATE_PATH=/tmp/state.json \
+            certweaver:ci -once 2>&1 | tee out.log
+          grep -q "ci.example.lan" out.log

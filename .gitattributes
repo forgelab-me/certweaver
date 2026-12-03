@@ -1,0 +1,10 @@
+# Normalise line endings: scripts and the Dockerfile are used on Linux, where a
+# CRLF in a shell script breaks the shebang.
+* text=auto eol=lf
+
+# PowerShell helpers are meant for Windows.
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.exe binary

@@ -1,0 +1,13 @@
+.git
+.github
+.env
+/secrets
+*.pem
+*.crt
+*.key
+dist
+data
+docs
+scripts
+*.md
+compose*.yaml

@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
+to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-03
+
+### Added
+
+- Two sources of certificates, usable together or alone (`DOCKER_ENABLED=false` for Git only):
+  - **Docker**: running containers (events + periodic resync). Labels `certweaver.enable`, `certweaver.cn`,
+    `certweaver.san`, `certweaver.template`, `certweaver.application`, `certweaver.key`. With
+    `certweaver.cn`, one certificate carries the CN and the SANs. Without it, the Traefik `Host(...)` /
+    `HostSNI(...)` rules give one certificate per name, and a rule on a name under `DOMAINS` is enough
+    without any certweaver label.
+  - **Git**: certweaver clones repositories holding compose files (read-only SSH deploy key or public HTTPS,
+    pure Go, no `git` binary) and issues the certificates before the stacks are deployed, one per name.
+    Several repositories, each with its own `key=`, `branch=` and `path=`; compose files selected by
+    `GIT_COMPOSE_FILES`; SSH host keys always verified (`GIT_KNOWN_HOSTS_FILE`).
+- `DOMAINS` restricts the names deduced from Traefik rules, so your internal CA is never asked for public
+  names. Empty: nothing is deduced without `certweaver.enable`.
+- Enrollment against Microsoft AD CS Web Enrollment (`/certsrv`) with NTLMv2 and channel binding through the
+  [`ntlmcbt`](https://pkg.go.dev/github.com/forgelab-me/ntlmcbt) module (compatible with IIS Extended
+  Protection, Windows Server 2025), or Basic over HTTPS as a fallback.
+- Import of certificate, private key and chain into Infisical Cert Manager (Universal Auth), with a default
+  application overridable per container or service.
+- Renewal before expiry (`RENEW_BEFORE`), reissue when the parameters change, retry pause (`RETRY_AFTER`);
+  a failing source never blocks the others.
+- Each secret (`ADCS_PASSWORD`, `INFISICAL_CLIENT_SECRET`, `GIT_SSH_KEY`) can be given as a plain variable or
+  with the Docker `*_FILE` convention. An existing file wins; a missing file falls back to the variable with a
+  warning. `compose.yaml` uses plain variables from `.env`; `compose.secrets.yaml` switches to Docker secrets.
+- `-check` (with `-v`), `-once`, `-version` flags and `DRY_RUN` mode.
+- Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
+  proxy.
+
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/forgelab-me/certweaver/releases/tag/v0.1.0

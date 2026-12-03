@@ -1,0 +1,12 @@
+# Local configuration and secrets: never commit these.
+.env
+/secrets/
+*.pem
+*.crt
+*.key
+# Public example certificate (self-signed, no private key)
+!/examples/*.crt
+
+# Build output and local data
+/dist/
+/data/

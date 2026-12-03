@@ -1,0 +1,7 @@
+# Picked up automatically by `docker compose` in a checkout: builds the image
+# from source instead of pulling it from ghcr.io. Delete it to use the published image.
+# With explicit -f options it is no longer automatic: add -f compose.override.yaml.
+services:
+  certweaver:
+    build: .
+    image: certweaver:dev
