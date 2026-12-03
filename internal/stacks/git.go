@@ -10,13 +10,16 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
+	"github.com/go-git/go-git/v5/storage/memory"
 )
 
 // Repo is a Git repository holding compose files.
@@ -80,6 +83,9 @@ type Syncer interface {
 type GoGit struct {
 	DefaultKey []byte // content of the default SSH deploy key
 	KnownHosts string // known_hosts file; required for SSH remotes
+
+	// Clone replaces git.PlainCloneContext (tests only).
+	Clone func(ctx context.Context, path string, isBare bool, o *git.CloneOptions) (*git.Repository, error)
 }
 
 func (g GoGit) auth(r Repo) (transport.AuthMethod, error) {
@@ -120,33 +126,95 @@ func (g GoGit) auth(r Repo) (transport.AuthMethod, error) {
 	return pk, nil
 }
 
+// azureHost reports whether the repository lives on Azure DevOps, whose server needs go-git's
+// multi_ack capabilities and does not follow incremental fetches reliably.
+func azureHost(rawURL string) bool {
+	ep, err := transport.NewEndpoint(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(ep.Host)
+	return h == "dev.azure.com" || h == "ssh.dev.azure.com" || strings.HasSuffix(h, ".visualstudio.com")
+}
+
+var quirkMu sync.Mutex
+
+// applyQuirks adapts go-git's global capability list to the server, and returns the function that
+// restores it. Azure DevOps requires multi_ack and multi_ack_detailed, which go-git lists as
+// unsupported by default (see go-git's Azure DevOps example).
+func applyQuirks(rawURL string) (restore func()) {
+	quirkMu.Lock()
+	saved := transport.UnsupportedCapabilities
+	if azureHost(rawURL) {
+		transport.UnsupportedCapabilities = []capability.Capability{capability.ThinPack}
+	}
+	return func() {
+		transport.UnsupportedCapabilities = saved
+		quirkMu.Unlock()
+	}
+}
+
+// Sync brings dir up to date with the remote branch. The last good checkout is never lost: a new
+// clone is made next to it and only replaces it once complete.
 func (g GoGit) Sync(ctx context.Context, r Repo, dir string) error {
 	auth, err := g.auth(r)
 	if err != nil {
 		return err
 	}
+	restore := applyQuirks(r.URL)
+	defer restore()
+
 	repo, err := git.PlainOpen(dir)
-	if errors.Is(err, git.ErrRepositoryNotExists) {
-		opts := &git.CloneOptions{URL: r.URL, Auth: auth, Depth: 1, SingleBranch: true}
-		if r.Branch != "" {
-			opts.ReferenceName = plumbing.NewBranchReferenceName(r.Branch)
-		}
-		_, err = git.PlainCloneContext(ctx, dir, false, opts)
-		if err != nil {
-			_ = os.RemoveAll(dir) // do not leave a half clone behind
-			return fmt.Errorf("clone: %w", err)
-		}
-		return nil
-	}
 	if err != nil {
-		return fmt.Errorf("open checkout: %w", err)
+		if !errors.Is(err, git.ErrRepositoryNotExists) {
+			_ = os.RemoveAll(dir) // unreadable checkout: start again
+		}
+		return g.freshClone(ctx, r, auth, dir)
 	}
 
+	_, updErr := g.update(ctx, repo, r, auth)
+	if updErr == nil {
+		return nil
+	}
+	// Incremental updates are the fragile part (shallow history, some servers): a clean clone replaces
+	// the checkout. If that fails too (server down), the previous checkout stays in place.
+	if err := g.freshClone(ctx, r, auth, dir); err != nil {
+		return fmt.Errorf("update: %v; fresh clone: %w", updErr, err)
+	}
+	return nil
+}
+
+// update fetches the branch checked out in repo, unless the remote did not move. On Azure DevOps it
+// refuses to fetch incrementally (reported by go-git as unreliable) and asks for a fresh clone.
+func (g GoGit) update(ctx context.Context, repo *git.Repository, r Repo, auth transport.AuthMethod) (bool, error) {
 	head, err := repo.Head()
 	if err != nil {
-		return fmt.Errorf("checkout without HEAD: %w", err)
+		return false, fmt.Errorf("checkout without HEAD: %w", err)
 	}
 	branch := head.Name()
+
+	// One cheap round trip tells whether anything changed (the advertised refs, no negotiation).
+	rem := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{Name: "origin", URLs: []string{r.URL}})
+	refs, err := rem.ListContext(ctx, &git.ListOptions{Auth: auth})
+	if err != nil {
+		return false, fmt.Errorf("list remote: %w", err)
+	}
+	var remoteHash plumbing.Hash
+	for _, ref := range refs {
+		if ref.Name() == branch {
+			remoteHash = ref.Hash()
+		}
+	}
+	if remoteHash.IsZero() {
+		return false, fmt.Errorf("branch %s not found on the remote", branch.Short())
+	}
+	if remoteHash == head.Hash() {
+		return true, nil
+	}
+	if azureHost(r.URL) {
+		return false, errors.New("Azure DevOps: replacing the checkout instead of fetching")
+	}
+
 	remote := plumbing.NewRemoteReferenceName("origin", branch.Short())
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
@@ -156,20 +224,54 @@ func (g GoGit) Sync(ctx context.Context, r Repo, dir string) error {
 		Force:      true,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return fmt.Errorf("fetch: %w", err)
+		return false, fmt.Errorf("fetch: %w", err)
 	}
 	ref, err := repo.Reference(remote, true)
 	if err != nil {
-		return fmt.Errorf("remote branch %s: %w", branch.Short(), err)
+		return false, fmt.Errorf("remote branch %s: %w", branch.Short(), err)
 	}
 	wt, err := repo.Worktree()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := wt.Reset(&git.ResetOptions{Commit: ref.Hash(), Mode: git.HardReset}); err != nil {
-		return fmt.Errorf("update checkout: %w", err)
+		return false, fmt.Errorf("update checkout: %w", err)
 	}
-	return nil
+	return false, nil
+}
+
+// freshClone clones into dir+".new" and swaps it in once complete. It tries a shallow clone first
+// (small and fast) and a full one if the server cannot serve it (a shallow request some servers
+// answer with a pack that lacks the commit: "object not found").
+func (g GoGit) freshClone(ctx context.Context, r Repo, auth transport.AuthMethod, dir string) error {
+	clone := g.Clone
+	if clone == nil {
+		clone = git.PlainCloneContext
+	}
+	tmp := dir + ".new"
+	defer os.RemoveAll(tmp)
+
+	var errs []error
+	for _, depth := range []int{1, 0} {
+		_ = os.RemoveAll(tmp)
+		opts := &git.CloneOptions{URL: r.URL, Auth: auth, Depth: depth, SingleBranch: true}
+		if r.Branch != "" {
+			opts.ReferenceName = plumbing.NewBranchReferenceName(r.Branch)
+		}
+		if _, err := clone(ctx, tmp, false, opts); err != nil {
+			errs = append(errs, fmt.Errorf("clone (depth %d): %w", depth, err))
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+			return err
+		}
+		_ = os.RemoveAll(dir)
+		return os.Rename(tmp, dir)
+	}
+	return errors.Join(errs...)
 }
 
 // checkoutDir is a stable directory for a repository under base.

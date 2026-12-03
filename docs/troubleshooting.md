@@ -85,6 +85,8 @@ Login works but the identity has no import permission on the target **applicatio
 | `authentication required` / `repository not found` | The deploy key is not added to this repository (GitHub needs one key per repository: use `;key=` per repository). |
 | Names found in Git but nothing is issued | With an empty `DOMAINS`, names are not deduced from Traefik rules: set it, or add `certweaver.enable: "true"` to the service. |
 | `host "app.${DOMAIN}" has an unresolved variable` | The value lives in your deployment tool, not in Git. Name the host with `certweaver.cn`, or give the variable a default (`${DOMAIN:-lab.local}`). |
+| `clone: invalid reset option: object not found` | The server answered a shallow (`depth 1`) clone with an incomplete pack. certweaver now retries with a full clone by itself and reports both attempts if both fail. Azure DevOps (`dev.azure.com`, `*.visualstudio.com`) is recognised: it needs go-git's `multi_ack` capabilities, enabled for it, and it is updated by replacing the checkout instead of fetching. |
+| `update: ...; fresh clone: ...` | The incremental update failed, and so did a clean clone. The previous checkout is kept and still used; the second error is the real one (network, credentials). |
 | `file://` repository fails in the image | The image has no `git` binary; use an SSH or HTTPS URL. |
 
 See [Git source](git-source.md). Run `docker compose run --rm -e DRY_RUN=true -e LOG_LEVEL=debug certweaver -once`

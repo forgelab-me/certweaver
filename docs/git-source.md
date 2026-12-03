@@ -161,7 +161,14 @@ Public repositories can use `https://` URLs without any key. certweaver uses no 
 
 ## Behaviour
 
-- A Git outage never removes certificates: the last checkout is still read and the error is logged.
+- A Git outage never removes certificates: the last checkout is still read and the error is logged. New
+  content is cloned next to the checkout and only replaces it once complete.
+- Each fetch first asks the server for the branch's current commit (one cheap request) and does nothing if it
+  has not moved. If an incremental update fails, a clean clone replaces the checkout; clones start shallow
+  and fall back to a full clone when a server cannot serve a shallow one.
+- Azure DevOps is recognised by its host name: go-git's `multi_ack` capabilities, which it requires, are
+  enabled for it, and its checkout is replaced rather than fetched (go-git documents incremental fetches on
+  Azure DevOps as unreliable).
 - Fetches are throttled to one per 15 seconds, even when Docker events trigger many passes.
 - The same name asked by Git and by a container, or by two files, is issued once (first declaration wins; a
   warning is logged if their parameters differ).

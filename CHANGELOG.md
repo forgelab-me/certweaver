@@ -7,6 +7,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-03
+
+### Fixed
+
+- Git source: cloning failed with `invalid reset option: object not found` on servers that cannot serve a
+  shallow clone. Clones still start shallow (small and fast) and now fall back to a full clone by
+  themselves; when both attempts fail, both errors are reported.
+- Git source: Azure DevOps is supported. It is recognised by its host name, go-git's `multi_ack`
+  capabilities, which it requires, are enabled for it, and its checkout is replaced instead of fetched.
+- Git source: a new clone only replaces the existing checkout once complete, and a failed update keeps the
+  previous checkout, so a Git outage never removes certificates.
+
+### Changed
+
+- Git source: the remote is only fetched when the branch moved (one cheap request tells), and a failed
+  incremental update is retried as a clean clone.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added
@@ -37,5 +54,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
   proxy.
 
-[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/forgelab-me/certweaver/releases/tag/v0.1.0

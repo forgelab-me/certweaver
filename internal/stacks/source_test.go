@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/forgelab-me/certweaver/internal/labels"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 )
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -314,5 +317,140 @@ func TestSourceUsesCustomPatterns(t *testing.T) {
 	wants, err := src.Wanted(t.Context())
 	if err != nil || len(wants) != 1 || wants[0].Spec.CN != "web.lab.local" {
 		t.Fatalf("%+v %v", wants, err)
+	}
+}
+
+func TestAzureDevOpsDetection(t *testing.T) {
+	for url, want := range map[string]bool{
+		"https://dev.azure.com/org/project/_git/repo":    true,
+		"git@ssh.dev.azure.com:v3/org/project/repo":      true,
+		"https://org.visualstudio.com/project/_git/repo": true,
+		"https://github.com/org/repo.git":                false,
+		"git@github.com:org/repo.git":                    false,
+		"https://git.example.lan/dev.azure.com/repo.git": false,
+	} {
+		if got := azureHost(url); got != want {
+			t.Errorf("%s: got %v", url, got)
+		}
+	}
+}
+
+func TestAzureQuirksAreAppliedThenRestored(t *testing.T) {
+	before := append([]capability.Capability(nil), transport.UnsupportedCapabilities...)
+	restore := applyQuirks("https://dev.azure.com/org/p/_git/r")
+	if len(transport.UnsupportedCapabilities) != 1 || transport.UnsupportedCapabilities[0] != capability.ThinPack {
+		t.Fatalf("multi_ack must be allowed for Azure DevOps: %v", transport.UnsupportedCapabilities)
+	}
+	restore()
+	if !reflect.DeepEqual(transport.UnsupportedCapabilities, before) {
+		t.Fatalf("restore: %v, expected %v", transport.UnsupportedCapabilities, before)
+	}
+	restore = applyQuirks("https://github.com/org/repo.git")
+	if !reflect.DeepEqual(transport.UnsupportedCapabilities, before) {
+		t.Fatalf("other hosts keep go-git's defaults: %v", transport.UnsupportedCapabilities)
+	}
+	restore()
+}
+
+func needGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+}
+
+// A server that answers a shallow clone with a pack missing the commit ("object not found") must not
+// leave certweaver without a checkout: it falls back to a full clone.
+func TestShallowCloneRefusedFallsBackToFullClone(t *testing.T) {
+	needGit(t)
+	origin := t.TempDir()
+	commit(t, origin, map[string]string{"compose.yaml": webCompose}, "first")
+
+	var depths []int
+	g := GoGit{Clone: func(ctx context.Context, path string, bare bool, o *git.CloneOptions) (*git.Repository, error) {
+		depths = append(depths, o.Depth)
+		if o.Depth == 1 {
+			return nil, errors.New("invalid reset option: object not found")
+		}
+		return git.PlainCloneContext(ctx, path, bare, o)
+	}}
+	dir := filepath.Join(t.TempDir(), "checkout")
+	if err := g.Sync(t.Context(), Repo{URL: origin}, dir); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(depths, []int{1, 0}) {
+		t.Fatalf("expected a shallow attempt then a full clone: %v", depths)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "compose.yaml")); err != nil {
+		t.Fatalf("checkout missing: %v", err)
+	}
+	if _, err := os.Stat(dir + ".new"); err == nil {
+		t.Fatal("the temporary clone must be cleaned up")
+	}
+}
+
+func TestBothCloneAttemptsFailingLeavesNothingAndReportsBoth(t *testing.T) {
+	needGit(t)
+	origin := t.TempDir()
+	commit(t, origin, map[string]string{"compose.yaml": webCompose}, "first")
+	g := GoGit{Clone: func(context.Context, string, bool, *git.CloneOptions) (*git.Repository, error) {
+		return nil, errors.New("object not found")
+	}}
+	dir := filepath.Join(t.TempDir(), "checkout")
+	err := g.Sync(t.Context(), Repo{URL: origin}, dir)
+	if err == nil || !strings.Contains(err.Error(), "depth 1") || !strings.Contains(err.Error(), "depth 0") {
+		t.Fatalf("both attempts must be reported: %v", err)
+	}
+	if _, serr := os.Stat(dir); serr == nil {
+		t.Fatal("no half checkout may remain")
+	}
+}
+
+// The previous checkout survives an update that fails (server down): certificates keep being served.
+func TestFailedUpdateKeepsThePreviousCheckout(t *testing.T) {
+	needGit(t)
+	origin := t.TempDir()
+	commit(t, origin, map[string]string{"compose.yaml": webCompose}, "first")
+	dir := filepath.Join(t.TempDir(), "checkout")
+	g := GoGit{}
+	if err := g.Sync(t.Context(), Repo{URL: origin}, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(origin); err != nil { // the server disappears
+		t.Fatal(err)
+	}
+	if err := g.Sync(t.Context(), Repo{URL: origin}, dir); err == nil {
+		t.Fatal("the outage must be reported")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "compose.yaml")); err != nil || string(b) != webCompose {
+		t.Fatalf("the previous checkout must be intact: %v", err)
+	}
+}
+
+// When the remote moved, a clean clone (or a fetch) brings the new content; when it did not, nothing is done.
+func TestUpdateFollowsTheRemoteAndSkipsWhenUnchanged(t *testing.T) {
+	needGit(t)
+	origin := t.TempDir()
+	commit(t, origin, map[string]string{"compose.yaml": webCompose}, "first")
+	dir := filepath.Join(t.TempDir(), "checkout")
+	clones := 0
+	g := GoGit{Clone: func(ctx context.Context, path string, bare bool, o *git.CloneOptions) (*git.Repository, error) {
+		clones++
+		return git.PlainCloneContext(ctx, path, bare, o)
+	}}
+	for i := 0; i < 3; i++ {
+		if err := g.Sync(t.Context(), Repo{URL: origin}, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if clones != 1 {
+		t.Fatalf("an unchanged remote must not be cloned again: %d clones", clones)
+	}
+	commit(t, origin, map[string]string{"compose.yaml": strings.ReplaceAll(webCompose, "web.lab", "next.lab")}, "second")
+	if err := g.Sync(t.Context(), Repo{URL: origin}, dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "compose.yaml")); !strings.Contains(string(b), "next.lab") {
+		t.Fatalf("the new commit must be checked out: %s", b)
 	}
 }

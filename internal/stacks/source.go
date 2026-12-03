@@ -105,6 +105,9 @@ func (s *Source) Wanted(ctx context.Context) ([]reconcile.Want, error) {
 		if err := s.lastErr[repo.URL]; err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", repo.Name(), err))
 		}
+		if _, statErr := os.Stat(dir); statErr != nil && s.lastErr[repo.URL] != nil {
+			continue // never fetched and the fetch failed: the error above says why
+		}
 		w, err := s.read(repo, dir)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", repo.Name(), err))
