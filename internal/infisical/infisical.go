@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -136,5 +137,83 @@ func (c *Client) ImportCertificate(ctx context.Context, r ImportRequest) (*Impor
 			return nil, fmt.Errorf("importing the certificate: %w", err)
 		}
 		return &out, nil
+	}
+}
+
+// ErrSearchUnavailable means the Infisical identity may not search certificates (403) or the instance
+// has no such endpoint (404, 405, 501). Callers carry on without looking for existing certificates.
+var ErrSearchUnavailable = errors.New("certificate search is not available")
+
+// Existing is a certificate already present in Cert Manager.
+type Existing struct {
+	ID            string
+	SerialNumber  string
+	CommonName    string
+	AltNames      string // as returned by Infisical, e.g. "DNS:a.example.lan, DNS:b.example.lan"
+	NotAfter      time.Time
+	HasPrivateKey bool
+}
+
+// FindCertificate returns the active certificate with this common name that expires last, or nil when
+// there is none. applicationID restricts the search to one application when it is not empty.
+func (c *Client) FindCertificate(ctx context.Context, commonName, applicationID string) (*Existing, error) {
+	body := map[string]any{
+		"commonName": commonName,
+		"status":     []string{"active"},
+		"limit":      100,
+		"sortBy":     "notAfter",
+		"sortOrder":  "desc",
+	}
+	if applicationID != "" {
+		body["applicationIds"] = []string{applicationID}
+	}
+	for attempt := 0; ; attempt++ {
+		tok, err := c.login(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Certificates []struct {
+				ID            string    `json:"id"`
+				SerialNumber  string    `json:"serialNumber"`
+				CommonName    string    `json:"commonName"`
+				AltNames      *string   `json:"altNames"`
+				NotAfter      time.Time `json:"notAfter"`
+				HasPrivateKey bool      `json:"hasPrivateKey"`
+			} `json:"certificates"`
+		}
+		err = c.post(ctx, "/api/v1/cert-manager/certificates/search", tok, body, &out)
+		var ae *apiError
+		if errors.As(err, &ae) {
+			switch ae.Status {
+			case http.StatusUnauthorized:
+				if attempt == 0 {
+					c.invalidate()
+					continue
+				}
+			case http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+				return nil, fmt.Errorf("%w: %v", ErrSearchUnavailable, err)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("searching certificates: %w", err)
+		}
+		var found []Existing
+		for _, x := range out.Certificates {
+			if !strings.EqualFold(x.CommonName, commonName) {
+				continue
+			}
+			e := Existing{ID: x.ID, SerialNumber: x.SerialNumber, CommonName: x.CommonName,
+				NotAfter: x.NotAfter, HasPrivateKey: x.HasPrivateKey}
+			if x.AltNames != nil {
+				e.AltNames = *x.AltNames
+			}
+			found = append(found, e)
+		}
+		if len(found) == 0 {
+			return nil, nil
+		}
+		sort.SliceStable(found, func(i, j int) bool { return found[i].NotAfter.After(found[j].NotAfter) })
+		return &found[0], nil
 	}
 }

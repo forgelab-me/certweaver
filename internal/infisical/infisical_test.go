@@ -2,6 +2,7 @@ package infisical
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -89,5 +90,71 @@ func TestImportSurfacesAPIMessage(t *testing.T) {
 	_, err := NewWithClient(srv.URL, "c", "s", srv.Client()).ImportCertificate(t.Context(), ImportRequest{CertificatePEM: "C"})
 	if err == nil || !strings.Contains(err.Error(), "not allowed to import") || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected the API message, got %v", err)
+	}
+}
+
+func searchServer(t *testing.T, status int, body string, got *map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/universal-auth/login":
+			fmt.Fprint(w, `{"accessToken":"tok","expiresIn":7200}`)
+		case "/api/v1/cert-manager/certificates/search":
+			if got != nil {
+				json.NewDecoder(r.Body).Decode(got)
+			}
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestFindCertificatePicksTheLatestExactMatch(t *testing.T) {
+	var got map[string]any
+	srv := searchServer(t, 200, `{"totalCount":3,"certificates":[
+		{"id":"old","commonName":"api.example.lan","serialNumber":"01","notAfter":"2027-01-01T00:00:00Z","hasPrivateKey":true},
+		{"id":"new","commonName":"API.example.lan","serialNumber":"02","altNames":"DNS:api.example.lan","notAfter":"2028-12-01T00:00:00Z","hasPrivateKey":true},
+		{"id":"other","commonName":"api.example.lan.evil","serialNumber":"03","notAfter":"2030-01-01T00:00:00Z","hasPrivateKey":true}]}`, &got)
+	defer srv.Close()
+	c := NewWithClient(srv.URL, "cid", "sec", srv.Client())
+
+	ex, err := c.FindCertificate(t.Context(), "api.example.lan", "app-1")
+	if err != nil || ex == nil || ex.ID != "new" || ex.AltNames != "DNS:api.example.lan" || !ex.HasPrivateKey {
+		t.Fatalf("%+v %v", ex, err)
+	}
+	if got["commonName"] != "api.example.lan" || fmt.Sprint(got["applicationIds"]) != "[app-1]" || fmt.Sprint(got["status"]) != "[active]" {
+		t.Fatalf("unexpected search body: %v", got)
+	}
+}
+
+func TestFindCertificateWithoutApplicationOmitsTheFilter(t *testing.T) {
+	var got map[string]any
+	srv := searchServer(t, 200, `{"totalCount":0,"certificates":[]}`, &got)
+	defer srv.Close()
+	ex, err := NewWithClient(srv.URL, "cid", "sec", srv.Client()).FindCertificate(t.Context(), "a.example.lan", "")
+	if err != nil || ex != nil {
+		t.Fatalf("%+v %v", ex, err)
+	}
+	if _, has := got["applicationIds"]; has {
+		t.Fatal("applicationIds must be absent without an application")
+	}
+}
+
+func TestFindCertificateErrors(t *testing.T) {
+	for _, status := range []int{403, 404} {
+		srv := searchServer(t, status, `{"message":"no"}`, nil)
+		_, err := NewWithClient(srv.URL, "cid", "sec", srv.Client()).FindCertificate(t.Context(), "a", "")
+		srv.Close()
+		if !errors.Is(err, ErrSearchUnavailable) {
+			t.Fatalf("%d: %v", status, err)
+		}
+	}
+	srv := searchServer(t, 500, `{"message":"boom"}`, nil)
+	defer srv.Close()
+	_, err := NewWithClient(srv.URL, "cid", "sec", srv.Client()).FindCertificate(t.Context(), "a", "")
+	if err == nil || errors.Is(err, ErrSearchUnavailable) {
+		t.Fatalf("a 500 is a real failure: %v", err)
 	}
 }

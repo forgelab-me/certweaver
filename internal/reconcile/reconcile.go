@@ -45,13 +45,21 @@ type Importer interface {
 	ImportCertificate(ctx context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error)
 }
 
+// Finder looks for a certificate already present in Cert Manager (optional).
+type Finder interface {
+	FindCertificate(ctx context.Context, commonName, applicationID string) (*infisical.Existing, error)
+}
+
 type Reconciler struct {
 	Lister   Lister   // running containers carrying labels (optional)
 	Sources  []Source // additional sources, e.g. compose files read from Git
 	Enroller Enroller
 	Importer Importer
-	State    *state.Store
-	Log      *slog.Logger
+	// Finder lets a certificate missing from the state be adopted when Cert Manager already holds a
+	// valid one (state lost, certificate imported by hand) instead of issuing a duplicate. Optional.
+	Finder Finder
+	State  *state.Store
+	Log    *slog.Logger
 
 	// Domains restricts the names deduced from Traefik rules of containers (and compose files)
 	// that do not say certweaver.enable. Empty: nothing is deduced without certweaver.enable.
@@ -64,8 +72,9 @@ type Reconciler struct {
 	DryRun             bool
 	Now                func() time.Time // replaceable in tests
 
-	mu       sync.Mutex
-	lastFail map[string]time.Time
+	mu             sync.Mutex
+	lastFail       map[string]time.Time
+	searchDisabled bool
 }
 
 type desired struct {
@@ -126,6 +135,17 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		if !need {
 			log.Debug("certificate up to date")
 			continue
+		}
+		if reason == "new certificate" {
+			adopted, err := r.adopt(ctx, key, d.spec, now, log)
+			if err != nil {
+				log.Error("looking for an existing certificate failed, retrying later", "err", err)
+				errs = append(errs, fmt.Errorf("%s: %w", d.spec.CN, err))
+				continue
+			}
+			if adopted {
+				continue
+			}
 		}
 		if t, failed := r.lastFail[key]; failed && now.Sub(t) < r.RetryAfter {
 			log.Debug("recent failure, retrying later", "retry_in", r.RetryAfter-now.Sub(t))
@@ -266,4 +286,83 @@ func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, lo
 	log.Info("certificate issued and imported", "certificate_id", imp.CertificateID,
 		"not_after", res.NotAfter.Format(time.RFC3339), "serial", res.Serial)
 	return nil
+}
+
+// adopt records a certificate already present in Cert Manager instead of issuing a new one. It returns
+// true when the certificate is covered (so nothing must be issued). A failure other than "search not
+// allowed" is returned: issuing blindly could duplicate a certificate that exists.
+func (r *Reconciler) adopt(ctx context.Context, key string, spec labels.Spec, now time.Time, log *slog.Logger) (bool, error) {
+	if r.Finder == nil || r.searchDisabled {
+		return false, nil
+	}
+	ex, err := r.Finder.FindCertificate(ctx, spec.CN, spec.Application)
+	if errors.Is(err, infisical.ErrSearchUnavailable) {
+		r.searchDisabled = true
+		log.Warn("cannot search Cert Manager, existing certificates will not be adopted "+
+			"(grant the identity certificate read access, or set ADOPT_EXISTING=false)", "err", err)
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ex == nil {
+		return false, nil
+	}
+	if !ex.HasPrivateKey {
+		log.Info("a certificate exists in Cert Manager but without its private key, issuing a new one",
+			"certificate_id", ex.ID)
+		return false, nil
+	}
+	if !coversNames(ex, spec) {
+		log.Info("a certificate exists in Cert Manager but does not cover the wanted names, issuing a new one",
+			"certificate_id", ex.ID, "alt_names", ex.AltNames)
+		return false, nil
+	}
+	if ex.NotAfter.Sub(now) < r.RenewBefore {
+		log.Info("a certificate exists in Cert Manager but expires too soon, issuing a new one",
+			"certificate_id", ex.ID, "not_after", ex.NotAfter.Format("2006-01-02"))
+		return false, nil
+	}
+	if r.DryRun {
+		log.Info("dry-run: already in Cert Manager, it would be adopted (no certificate issued)",
+			"certificate_id", ex.ID, "not_after", ex.NotAfter.Format("2006-01-02"))
+		return true, nil
+	}
+	err = r.State.Put(key, state.Entry{
+		SpecHash: spec.Hash(), CertificateID: ex.ID, Serial: ex.SerialNumber,
+		NotAfter: ex.NotAfter, IssuedAt: now,
+	})
+	if err != nil {
+		return false, fmt.Errorf("saving the state: %w", err)
+	}
+	log.Info("certificate already in Cert Manager, adopted (nothing issued)",
+		"certificate_id", ex.ID, "not_after", ex.NotAfter.Format(time.RFC3339), "serial", ex.SerialNumber)
+	return true, nil
+}
+
+// coversNames reports whether the existing certificate carries every name of the spec. Infisical returns
+// the SANs as one string ("DNS:a, DNS:b"), so it is read leniently; a certificate without any SAN data
+// only covers a spec made of its own common name.
+func coversNames(ex *infisical.Existing, spec labels.Spec) bool {
+	have := map[string]bool{strings.ToLower(ex.CommonName): true}
+	for _, f := range strings.FieldsFunc(ex.AltNames, func(c rune) bool { return c == ',' || c == ';' }) {
+		f = strings.ToLower(strings.TrimSpace(f))
+		for _, pre := range []string{"dns:", "ip address:", "ip:"} {
+			f = strings.TrimPrefix(f, pre)
+		}
+		if f != "" {
+			have[f] = true
+		}
+	}
+	for _, n := range spec.DNSNames {
+		if !have[strings.ToLower(n)] {
+			return false
+		}
+	}
+	for _, ip := range spec.IPs {
+		if !have[ip.String()] {
+			return false
+		}
+	}
+	return true
 }

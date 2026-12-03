@@ -65,6 +65,20 @@ Login works but the identity has no import permission on the target **applicatio
 [Infisical setup](setup-infisical.md#3-give-the-identity-the-right-to-import). Also check
 `INFISICAL_APPLICATION_ID` / the `certweaver.application` label points to the application you configured.
 
+## `cannot search Cert Manager, existing certificates will not be adopted`
+
+The identity may not read certificates, so certweaver cannot check what Cert Manager already holds. Grant it
+certificate read access on the application ([Infisical setup](setup-infisical.md#3-give-the-identity-the-right-to-import)),
+or set `ADOPT_EXISTING=false` to silence the warning. Until then a name missing from `/data/state.json` is
+issued again, which creates a second certificate under the same name.
+
+## A certificate is not issued although it is missing from `state.json`
+
+That is the adoption at work: a valid certificate with the same common name, covering the wanted names, with
+its private key and more than `RENEW_BEFORE` left, already exists in Cert Manager. certweaver records it
+(`certificate already in Cert Manager, adopted`) and issues nothing. To force a new one, delete the old
+certificate in Cert Manager, or set `ADOPT_EXISTING=false`.
+
 ## Nothing happens for a container
 
 - For Docker, the container needs either `certweaver.enable: "true"` plus `certweaver.cn` or a Traefik

@@ -180,7 +180,8 @@ if it is missing and the variable is set, the variable is used (with a warning).
 | `RESYNC_INTERVAL` | `1h` | Full check, on top of the Docker events. |
 | `RETRY_AFTER` | `10m` | Pause before retrying a failed issuance. |
 | `STATE_PATH` | `/data/state.json` | State file (no private keys). Keep `/data` on a volume. |
-| `DRY_RUN` | `false` | Log what would be issued without calling the CA or Infisical. |
+| `ADOPT_EXISTING` | `true` | Before issuing a certificate unknown to the state, look in Cert Manager for a valid one with the same name and reuse it instead of issuing a duplicate (needs certificate read access, see [Infisical setup](docs/setup-infisical.md)). |
+| `DRY_RUN` | `false` | Log what would be issued without calling the CA. With Infisical credentials it also reports what would be adopted from Cert Manager. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 
 ### Command-line flags

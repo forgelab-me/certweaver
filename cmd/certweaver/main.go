@@ -89,6 +89,10 @@ func main() {
 	}
 	if cfg.DryRun {
 		log.Warn("DRY_RUN mode: nothing will be issued")
+		// The search only reads: with Infisical credentials, the dry-run also tells what would be adopted.
+		if cfg.AdoptExisting && cfg.InfisicalClientID != "" && cfg.InfisicalClientSecret != "" {
+			rec.Finder = infisical.New(cfg.InfisicalURL, cfg.InfisicalClientID, cfg.InfisicalClientSecret)
+		}
 	} else {
 		pool, err := loadCABundle(cfg.ADCSCABundle)
 		if err != nil {
@@ -96,7 +100,11 @@ func main() {
 			os.Exit(2)
 		}
 		rec.Enroller = adcs.New(cfg.ADCSURL, cfg.ADCSUser, cfg.ADCSPassword, cfg.ADCSAuth, pool, nil)
-		rec.Importer = infisical.New(cfg.InfisicalURL, cfg.InfisicalClientID, cfg.InfisicalClientSecret)
+		ic := infisical.New(cfg.InfisicalURL, cfg.InfisicalClientID, cfg.InfisicalClientSecret)
+		rec.Importer = ic
+		if cfg.AdoptExisting {
+			rec.Finder = ic
+		}
 		if cfg.InfisicalApplication == "" {
 			log.Warn("INFISICAL_APPLICATION_ID is not set: without a certweaver.application label, the import targets no application")
 		}

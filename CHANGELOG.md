@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- A certificate unknown to the state file is no longer issued blindly: certweaver first looks in Cert
+  Manager for a valid one with the same common name (covering the wanted names, with its private key and
+  more than `RENEW_BEFORE` left) and adopts it. This avoids duplicates after a lost state volume or a manual
+  import. If the search fails for another reason than a missing permission, the certificate is skipped and
+  retried instead of risking a duplicate. `ADOPT_EXISTING=false` turns it off; `DRY_RUN` reports what would
+  be adopted when Infisical credentials are set. Needs certificate read access for the identity.
+
 ## [0.1.1] - 2026-12-03
 
 ### Fixed
@@ -54,6 +65,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
   proxy.
 
-[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/forgelab-me/certweaver/releases/tag/v0.1.0

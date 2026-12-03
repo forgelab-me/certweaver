@@ -51,6 +51,7 @@ type Config struct {
 	ResyncInterval time.Duration
 	RetryAfter     time.Duration
 	DryRun         bool
+	AdoptExisting  bool // reuse a valid certificate already in Cert Manager instead of issuing a new one
 	LogLevel       string
 }
 
@@ -141,6 +142,14 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.ADCSAuth != "ntlm" && c.ADCSAuth != "basic" {
 		errs = append(errs, fmt.Errorf("ADCS_AUTH: invalid value %q (ntlm or basic)", c.ADCSAuth))
+	}
+	c.AdoptExisting = true
+	if v := get("ADOPT_EXISTING", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("ADOPT_EXISTING: invalid value %q", v))
+		}
+		c.AdoptExisting = b
 	}
 	if v := get("DRY_RUN", ""); v != "" {
 		b, err := strconv.ParseBool(v)

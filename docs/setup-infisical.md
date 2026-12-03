@@ -27,6 +27,12 @@ permission is the most common failure: the API answers `403 You are not allowed 
 even though login works. Add the identity to the application with a role that includes certificate import
 (or a custom role with that permission).
 
+The identity should also be allowed to **read certificates** on that application. certweaver uses it
+(`POST /api/v1/cert-manager/certificates/search`) to adopt a certificate that already exists in Cert Manager
+under the same name, instead of issuing a duplicate when its state file does not know it (state volume lost,
+certificate imported by hand). Without that permission the search is skipped with a warning and certweaver
+behaves as before; `ADOPT_EXISTING=false` turns the search off.
+
 ## 4. Test
 
 The helper script imports a throwaway self-signed certificate and prints the HTTP result (Windows

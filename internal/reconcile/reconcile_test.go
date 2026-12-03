@@ -3,8 +3,10 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -340,5 +342,128 @@ func TestOptOutByContainer(t *testing.T) {
 	f.r.Domains = []string{"example.lan"}
 	if err := f.r.Run(t.Context()); err != nil || len(f.imp.reqs) != 0 {
 		t.Fatalf("%v %d", err, len(f.imp.reqs))
+	}
+}
+
+type fakeFinder struct {
+	found *infisical.Existing
+	err   error
+	calls int
+	cn    string
+	app   string
+}
+
+func (f *fakeFinder) FindCertificate(_ context.Context, cn, app string) (*infisical.Existing, error) {
+	f.calls++
+	f.cn, f.app = cn, app
+	return f.found, f.err
+}
+
+func existing(f *fixture, cn string, validFor time.Duration) *infisical.Existing {
+	return &infisical.Existing{
+		ID: "existing-1", SerialNumber: "0d", CommonName: cn, HasPrivateKey: true,
+		AltNames: "DNS:" + cn, NotAfter: f.now.Add(validFor),
+	}
+}
+
+func TestAdoptsACertificateAlreadyInCertManager(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	fd := &fakeFinder{found: existing(f, "web.example.lan", 400*24*time.Hour)}
+	f.r.Finder = fd
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.e.calls != 0 || len(f.imp.reqs) != 0 {
+		t.Fatal("nothing may be issued when a valid certificate already exists")
+	}
+	if fd.cn != "web.example.lan" || fd.app != "app-default" {
+		t.Fatalf("searched %q in %q", fd.cn, fd.app)
+	}
+	e, ok := f.r.State.Get("web.example.lan")
+	if !ok || e.CertificateID != "existing-1" {
+		t.Fatalf("the certificate must be recorded in the state: %+v", e)
+	}
+	// Recorded: the next pass does not even search again.
+	if err := f.r.Run(t.Context()); err != nil || fd.calls != 1 || f.e.calls != 0 {
+		t.Fatalf("second pass: calls=%d issued=%d err=%v", fd.calls, f.e.calls, err)
+	}
+}
+
+func TestDoesNotAdoptWhatCannotBeReused(t *testing.T) {
+	cases := map[string]func(*infisical.Existing){
+		"expires soon":        func(e *infisical.Existing) { e.NotAfter = e.NotAfter.Add(-395 * 24 * time.Hour) },
+		"no private key":      func(e *infisical.Existing) { e.HasPrivateKey = false },
+		"other names covered": func(e *infisical.Existing) { e.CommonName, e.AltNames = "other.example.lan", "DNS:other.example.lan" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, web("web", "web.example.lan", nil))
+			ex := existing(f, "web.example.lan", 400*24*time.Hour)
+			mutate(ex)
+			f.r.Finder = &fakeFinder{found: ex}
+			if err := f.r.Run(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if f.e.calls != 1 || len(f.imp.reqs) != 1 {
+				t.Fatalf("a new certificate must be issued, issued=%d", f.e.calls)
+			}
+		})
+	}
+}
+
+func TestIssuesWhenNothingExistsInCertManager(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.r.Finder = &fakeFinder{}
+	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 1 {
+		t.Fatalf("issued=%d err=%v", f.e.calls, err)
+	}
+}
+
+func TestSearchErrorSkipsInsteadOfDuplicating(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.r.Finder = &fakeFinder{err: errors.New("Infisical HTTP 500")}
+	if err := f.r.Run(t.Context()); err == nil {
+		t.Fatal("the failure must be reported")
+	}
+	if f.e.calls != 0 || len(f.imp.reqs) != 0 {
+		t.Fatal("nothing may be issued when we cannot know whether the certificate exists")
+	}
+}
+
+func TestSearchNotAllowedFallsBackToIssuing(t *testing.T) {
+	f := newFixture(t, web("a", "a.example.lan", nil), web("b", "b.example.lan", nil))
+	fd := &fakeFinder{err: fmt.Errorf("%w: 403", infisical.ErrSearchUnavailable)}
+	f.r.Finder = fd
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.e.calls != 2 || fd.calls != 1 {
+		t.Fatalf("issued=%d searches=%d (the search must be abandoned after the first refusal)", f.e.calls, fd.calls)
+	}
+}
+
+func TestDryRunReportsWhatWouldBeAdoptedWithoutRecording(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.r.DryRun = true
+	f.r.Finder = &fakeFinder{found: existing(f, "web.example.lan", 400*24*time.Hour)}
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.r.State.Get("web.example.lan"); ok {
+		t.Fatal("a dry-run must not write the state")
+	}
+}
+
+func TestCoversNames(t *testing.T) {
+	ex := &infisical.Existing{CommonName: "a.example.lan", AltNames: "DNS:a.example.lan, DNS:B.example.lan, IP Address:10.0.0.1"}
+	ok := labels.Spec{CN: "a.example.lan", DNSNames: []string{"a.example.lan", "b.example.lan"}, IPs: []net.IP{net.ParseIP("10.0.0.1")}}
+	if !coversNames(ex, ok) {
+		t.Fatal("all names are carried")
+	}
+	if coversNames(ex, labels.Spec{CN: "a.example.lan", DNSNames: []string{"c.example.lan"}}) {
+		t.Fatal("c.example.lan is not carried")
+	}
+	if !coversNames(&infisical.Existing{CommonName: "a.example.lan"}, labels.Spec{CN: "a.example.lan", DNSNames: []string{"a.example.lan"}}) {
+		t.Fatal("without SAN data the common name alone is covered")
 	}
 }
