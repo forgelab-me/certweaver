@@ -46,13 +46,11 @@ type Config struct {
 	// plain variable is set, ...).
 	Warnings []string
 
-	StatePath      string
 	RenewBefore    time.Duration
 	ResyncInterval time.Duration
 	RetryAfter     time.Duration
 	DryRun         bool
 	DeleteReplaced bool // delete the certificate a renewal replaces from Cert Manager
-	AdoptExisting  bool // reuse a valid certificate already in Cert Manager instead of issuing a new one
 	LogLevel       string
 }
 
@@ -112,7 +110,6 @@ func Load(getenv func(string) string) (*Config, error) {
 		ADCSCABundle:          get("ADCS_CA_BUNDLE", ""),
 		ADCSTemplate:          get("ADCS_TEMPLATE", ""),
 		ADCSAuth:              strings.ToLower(get("ADCS_AUTH", "ntlm")),
-		StatePath:             get("STATE_PATH", "/data/state.json"),
 		RenewBefore:           dur("RENEW_BEFORE", "30d"),
 		ResyncInterval:        dur("RESYNC_INTERVAL", "1h"),
 		RetryAfter:            dur("RETRY_AFTER", "10m"),
@@ -126,6 +123,11 @@ func Load(getenv func(string) string) (*Config, error) {
 		GitComposeFiles: splitList(getenv("GIT_COMPOSE_FILES")),
 	}
 	c.Warnings = warnings
+	for _, name := range []string{"STATE_PATH", "ADOPT_EXISTING"} {
+		if getenv(name) != "" {
+			c.Warnings = append(c.Warnings, name+" is no longer used: certweaver keeps no state file, Cert Manager is its record")
+		}
+	}
 	c.Domains = splitList(getenv("DOMAINS"))
 	if len(c.Domains) == 0 {
 		c.Domains = splitList(getenv("GIT_DOMAINS"))
@@ -150,14 +152,6 @@ func Load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("DELETE_REPLACED: invalid value %q", v))
 		}
 		c.DeleteReplaced = b
-	}
-	c.AdoptExisting = true
-	if v := get("ADOPT_EXISTING", ""); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("ADOPT_EXISTING: invalid value %q", v))
-		}
-		c.AdoptExisting = b
 	}
 	if v := get("DRY_RUN", ""); v != "" {
 		b, err := strconv.ParseBool(v)

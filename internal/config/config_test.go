@@ -213,3 +213,16 @@ func TestPlainSecretIsUsedWhenTheFileIsMissing(t *testing.T) {
 		t.Fatalf("%q %v %v", c.ADCSPassword, c.Warnings, err)
 	}
 }
+
+func TestRemovedSettingsAreReportedNotSilentlyIgnored(t *testing.T) {
+	c, err := Load(env(map[string]string{"DRY_RUN": "true", "STATE_PATH": "/data/state.json", "ADOPT_EXISTING": "true"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(c.Warnings, "\n")
+	for _, name := range []string{"STATE_PATH", "ADOPT_EXISTING"} {
+		if !strings.Contains(joined, name+" is no longer used") {
+			t.Errorf("no warning for %s: %q", name, joined)
+		}
+	}
+}

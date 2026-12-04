@@ -34,10 +34,12 @@ Infisical, as a PEM pair or a PFX, whenever it needs one.
   enrollment itself and uses Infisical's *import certificate* API.
 - Works with **Windows Server 2025 / IIS Extended Protection**: NTLMv2 client with channel
   binding (no `Basic` authentication required).
-- Renews before expiry (`RENEW_BEFORE`, 30 days by default) and re-issues when the labels change.
+- Renews before expiry (`RENEW_BEFORE`, 30 days by default) and re-issues when a wanted name is missing from
+  the certificate. **No state file**: Cert Manager is the only record, every pass starts from what it holds,
+  so running it twice changes nothing and losing a volume loses nothing.
 - Event-driven (Docker events) and Git polling, plus a periodic resync; retries failed issuances with a pause.
 - Safe by design: reads the Docker API through a read-only proxy (or needs no Docker access in Git mode),
-  verifies SSH host keys, keeps private keys out of its state file, supports Docker secrets (`*_FILE`),
+  verifies SSH host keys, keeps private keys in memory only (never on disk), supports Docker secrets (`*_FILE`),
   runs as non-root in a distroless image.
 - `-check` mode tests authentication and template visibility **without issuing anything**.
 - `DRY_RUN` mode lists what would be issued.
@@ -179,10 +181,8 @@ if it is missing and the variable is set, the variable is used (with a warning).
 | `RENEW_BEFORE` | `30d` | Renew when less than this remains before expiry (`d`, `h`, `m` suffixes). |
 | `RESYNC_INTERVAL` | `1h` | Full check, on top of the Docker events. |
 | `RETRY_AFTER` | `10m` | Pause before retrying a failed issuance. |
-| `STATE_PATH` | `/data/state.json` | State file (no private keys). Keep `/data` on a volume. |
-| `DELETE_REPLACED` | `false` | After a renewal, delete the certificate it replaces from Cert Manager (its private key goes with it; it is not revoked). Only certificates certweaver issued or adopted are ever deleted. Needs delete permission, see [Infisical setup](docs/setup-infisical.md). |
-| `ADOPT_EXISTING` | `true` | Before issuing a certificate unknown to the state, look in Cert Manager for a valid one with the same name and reuse it instead of issuing a duplicate (needs certificate read access, see [Infisical setup](docs/setup-infisical.md)). |
-| `DRY_RUN` | `false` | Log what would be issued without calling the CA. With Infisical credentials it also reports what would be adopted from Cert Manager. |
+| `DELETE_REPLACED` | `false` | Delete from Cert Manager every other active certificate with the same name in the same application as the one in use (old renewals, duplicates). Their private keys go with them; they are not revoked. Needs delete permission, see [Infisical setup](docs/setup-infisical.md). |
+| `DRY_RUN` | `false` | Log what would be issued without calling the CA. With Infisical credentials it also reads Cert Manager, to tell what already exists. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 
 ### Command-line flags
@@ -203,7 +203,7 @@ if it is missing and the variable is set, the variable is used (with a warning).
   nothing from the repositories is executed (only compose files are parsed).
 - Use a **dedicated service account** with `Read` + `Enroll` on a single template and nothing else.
 - Prefer Docker secrets (`./secrets/*`, git-ignored, see `compose.secrets.yaml`) to plain values in `.env` for passwords and the deploy key; `.env` is git-ignored too, but keep it out of backups and screenshots.
-- Private keys are generated in memory by certweaver, sent to Infisical and never written to its state.
+- Private keys are generated in memory by certweaver, sent to Infisical and never written to disk.
 - Keep `ADCS_URL` on HTTPS and give certweaver your CA certificate through `ADCS_CA_BUNDLE`.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.

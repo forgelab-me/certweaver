@@ -83,6 +83,6 @@ jobs:
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             --user root \
-            -e DRY_RUN=true -e ADCS_TEMPLATE=WebServer -e STATE_PATH=/tmp/state.json \
+            -e DRY_RUN=true -e ADCS_TEMPLATE=WebServer \
             certweaver:ci -once 2>&1 | tee out.log
           grep -q "ci.example.lan" out.log

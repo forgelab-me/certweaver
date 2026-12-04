@@ -170,9 +170,9 @@ type Existing struct {
 	HasPrivateKey bool
 }
 
-// FindCertificate returns the active certificate with this common name that expires last, or nil when
-// there is none. applicationID restricts the search to one application when it is not empty.
-func (c *Client) FindCertificate(ctx context.Context, commonName, applicationID string) (*Existing, error) {
+// FindCertificates returns the active certificates with exactly this common name, the one that expires last
+// first. applicationID restricts the search to one application when it is not empty.
+func (c *Client) FindCertificates(ctx context.Context, commonName, applicationID string) ([]Existing, error) {
 	body := map[string]any{
 		"commonName": commonName,
 		"status":     []string{"active"},
@@ -226,11 +226,8 @@ func (c *Client) FindCertificate(ctx context.Context, commonName, applicationID 
 			}
 			found = append(found, e)
 		}
-		if len(found) == 0 {
-			return nil, nil
-		}
 		sort.SliceStable(found, func(i, j int) bool { return found[i].NotAfter.After(found[j].NotAfter) })
-		return &found[0], nil
+		return found, nil
 	}
 }
 

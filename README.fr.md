@@ -34,10 +34,10 @@ en PEM ou en PFX, quand il en a besoin.
   certweaver fait l'enrôlement lui-même et utilise l'API d'*import de certificat*.
 - Compatible **Windows Server 2025 / Extended Protection d'IIS** : client NTLMv2 intégré avec channel
   binding (pas besoin d'activer l'authentification `Basic`).
-- Renouvelle avant expiration (`RENEW_BEFORE`, 30 jours par défaut) et réémet quand les labels changent.
+- Renouvelle avant expiration (`RENEW_BEFORE`, 30 jours par défaut) et réémet quand un nom voulu manque au certificat. **Pas de fichier d'état** : Cert Manager est la seule référence, chaque passage repart de ce qu'il contient ; le relancer deux fois ne change rien et perdre un volume ne coûte rien.
 - Réagit aux événements Docker et interroge Git, avec une resynchronisation périodique ; temporisation après un échec.
 - Sûr par conception : lit l'API Docker via un proxy en lecture seule (ou sans aucun accès Docker en mode
-  Git), vérifie les clés d'hôte SSH, ne garde aucune clé privée dans son état, gère les secrets Docker
+  Git), vérifie les clés d'hôte SSH, ne garde les clés privées qu'en mémoire (jamais sur disque), gère les secrets Docker
   (`*_FILE`), tourne en non-root dans une image distroless.
 - Mode `-check` : teste l'authentification et la visibilité du template **sans rien émettre**.
 - Mode `DRY_RUN` : liste ce qui serait émis.
@@ -179,10 +179,8 @@ est renseignée, la variable est utilisée (avec un avertissement).
 | `RENEW_BEFORE` | `30d` | Renouvelle quand il reste moins que cette durée (suffixes `d`, `h`, `m`). |
 | `RESYNC_INTERVAL` | `1h` | Vérification complète, en plus des événements Docker. |
 | `RETRY_AFTER` | `10m` | Pause avant de réessayer une émission en échec. |
-| `STATE_PATH` | `/data/state.json` | Fichier d'état (sans clé privée). Gardez `/data` sur un volume. |
-| `DELETE_REPLACED` | `false` | Après un renouvellement, supprime de Cert Manager le certificat remplacé (sa clé privée avec lui ; il n'est pas révoqué). Seuls les certificats émis ou repris par certweaver sont supprimés. Demande le droit de suppression, voir [Infisical](docs/setup-infisical.md). |
-| `ADOPT_EXISTING` | `true` | Avant d'émettre un certificat inconnu de l'état, cherche dans Cert Manager un certificat valide du même nom et le reprend au lieu d'émettre un doublon (demande le droit de lecture des certificats, voir [Infisical](docs/setup-infisical.md)). |
-| `DRY_RUN` | `false` | Journalise ce qui serait émis sans appeler la CA. Avec les identifiants Infisical, indique aussi ce qui serait repris dans Cert Manager. |
+| `DELETE_REPLACED` | `false` | Supprime de Cert Manager tout autre certificat actif de même nom dans la même application que celui en service (anciens renouvellements, doublons). Leurs clés privées partent avec eux ; ils ne sont pas révoqués. Demande le droit de suppression, voir [Infisical](docs/setup-infisical.md). |
+| `DRY_RUN` | `false` | Journalise ce qui serait émis sans appeler la CA. Avec les identifiants Infisical, lit aussi Cert Manager pour savoir ce qui existe déjà. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 
 Options de la ligne de commande : `-check` (teste l'authentification et le template, n'émet rien ; `-v`
@@ -199,7 +197,7 @@ affiche l'échange d'authentification, sans secret), `-once` (une seule passe, c
   d'hôte sont toujours vérifiées et rien du dépôt n'est exécuté (seuls les fichiers compose sont lus).
 - Utilisez un **compte de service dédié**, avec `Read` + `Enroll` sur un seul template.
 - Préférez les secrets Docker (`./secrets/*`, ignorés par git, voir `compose.secrets.yaml`) aux valeurs en clair dans `.env` pour les mots de passe et la clé de déploiement.
-- Les clés privées sont générées en mémoire, envoyées à Infisical et jamais écrites dans l'état.
+- Les clés privées sont générées en mémoire, envoyées à Infisical et jamais écrites sur disque.
 - Gardez `ADCS_URL` en HTTPS et fournissez le certificat de votre CA via `ADCS_CA_BUNDLE`.
 
 Voir [SECURITY.md](SECURITY.md) pour signaler une vulnérabilité.

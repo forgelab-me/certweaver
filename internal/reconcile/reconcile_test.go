@@ -2,12 +2,14 @@ package reconcile
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
-	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +18,6 @@ import (
 	"github.com/forgelab-me/certweaver/internal/dockerwatch"
 	"github.com/forgelab-me/certweaver/internal/infisical"
 	"github.com/forgelab-me/certweaver/internal/labels"
-	"github.com/forgelab-me/certweaver/internal/state"
 )
 
 type fakeLister struct{ containers []dockerwatch.Container }
@@ -30,59 +31,129 @@ type fakeEnroller struct {
 	notAfter time.Time
 	err      error
 	lastTpl  string
+	lastCN   string
+	lastDNS  []string
 }
 
-func (f *fakeEnroller) Enroll(_ context.Context, csr []byte, tpl string) (*adcs.Result, error) {
+func (f *fakeEnroller) Enroll(_ context.Context, csrPEM []byte, tpl string) (*adcs.Result, error) {
 	f.calls++
 	f.lastTpl = tpl
 	if f.err != nil {
 		return nil, f.err
 	}
+	block, _ := pem.Decode(csrPEM)
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	f.lastCN, f.lastDNS = csr.Subject.CommonName, csr.DNSNames
 	return &adcs.Result{CertPEM: "CERT", ChainPEM: "CHAIN", NotAfter: f.notAfter, Serial: "01"}, nil
 }
 
-type fakeImporter struct {
-	reqs []infisical.ImportRequest
-	err  error
+// fakeCM is a Cert Manager in memory: what it holds is what Reconciler sees on its next pass, as with the
+// real one, since certweaver keeps no state of its own.
+type fakeCM struct {
+	e        *fakeEnroller
+	reqs     []infisical.ImportRequest
+	certs    []infisical.Existing
+	apps     map[string]string // certificate ID -> application
+	err      error             // import failure
+	findErr  error
+	searches int
+	deleted  []string
+	delFail  map[string]bool
+	pending  bool
 }
 
-func (f *fakeImporter) ImportCertificate(_ context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error) {
+func (f *fakeCM) ImportCertificate(_ context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	f.reqs = append(f.reqs, r)
-	return &infisical.ImportResult{CertificateID: "cert-" + string(rune('0'+len(f.reqs)))}, nil
+	id := fmt.Sprintf("cert-%d", len(f.reqs))
+	alt := make([]string, len(f.e.lastDNS))
+	for i, n := range f.e.lastDNS {
+		alt[i] = "DNS:" + n
+	}
+	f.certs = append(f.certs, infisical.Existing{
+		ID: id, CommonName: r.FriendlyName, AltNames: strings.Join(alt, ", "),
+		NotAfter: f.e.notAfter, HasPrivateKey: r.PrivateKeyPEM != "",
+	})
+	if f.apps == nil {
+		f.apps = map[string]string{}
+	}
+	f.apps[id] = r.ApplicationID
+	return &infisical.ImportResult{CertificateID: id}, nil
+}
+
+func (f *fakeCM) FindCertificates(_ context.Context, cn, app string) ([]infisical.Existing, error) {
+	f.searches++
+	if f.findErr != nil {
+		return nil, f.findErr
+	}
+	var out []infisical.Existing
+	for _, c := range f.certs {
+		if strings.EqualFold(c.CommonName, cn) && (app == "" || f.apps[c.ID] == app || f.apps[c.ID] == "") {
+			out = append(out, c)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].NotAfter.After(out[j].NotAfter) })
+	return out, nil
+}
+
+func (f *fakeCM) DeleteCertificate(_ context.Context, id string) (bool, error) {
+	if f.delFail[id] {
+		return false, errors.New("Infisical HTTP 500")
+	}
+	f.deleted = append(f.deleted, id)
+	if f.pending {
+		return true, nil
+	}
+	for i, c := range f.certs {
+		if c.ID == id {
+			f.certs = append(f.certs[:i], f.certs[i+1:]...)
+			break
+		}
+	}
+	return false, nil
 }
 
 type fixture struct {
 	r   *Reconciler
 	l   *fakeLister
 	e   *fakeEnroller
-	imp *fakeImporter
+	imp *fakeCM
 	now time.Time
 }
 
 func newFixture(t *testing.T, containers ...dockerwatch.Container) *fixture {
 	t.Helper()
-	st, err := state.Open(filepath.Join(t.TempDir(), "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	f := &fixture{
 		l:   &fakeLister{containers: containers},
 		e:   &fakeEnroller{},
-		imp: &fakeImporter{},
 		now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
 	}
+	f.imp = &fakeCM{e: f.e}
 	f.e.notAfter = f.now.Add(90 * 24 * time.Hour)
 	f.r = &Reconciler{
-		Lister: f.l, Enroller: f.e, Importer: f.imp, State: st,
+		Lister: f.l, Enroller: f.e, Importer: f.imp, Finder: f.imp,
 		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		DefaultTemplate: "WebServer", DefaultApplication: "app-default",
 		RenewBefore: 30 * 24 * time.Hour, RetryAfter: 10 * time.Minute,
 		Now: func() time.Time { return f.now },
 	}
 	return f
+}
+
+// restart simulates a new process: nothing is remembered, only Cert Manager knows what exists.
+func (f *fixture) restart() {
+	old := f.r
+	f.r = &Reconciler{
+		Lister: old.Lister, Sources: old.Sources, Enroller: old.Enroller, Importer: old.Importer,
+		Finder: old.Finder, Deleter: old.Deleter, Log: old.Log, Domains: old.Domains,
+		DefaultTemplate: old.DefaultTemplate, DefaultApplication: old.DefaultApplication,
+		RenewBefore: old.RenewBefore, RetryAfter: old.RetryAfter, DryRun: old.DryRun, Now: old.Now,
+	}
 }
 
 func web(name, cn string, extra map[string]string) dockerwatch.Container {
@@ -177,14 +248,19 @@ func TestFailureBacksOffThenRetries(t *testing.T) {
 	}
 }
 
-func TestImportFailureDoesNotRecordState(t *testing.T) {
+func TestImportFailureLeavesNothingBehind(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
 	f.imp.err = errors.New("403")
 	if err := f.r.Run(t.Context()); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, ok := f.r.State.Get("web.example.lan"); ok {
-		t.Fatal("the state must not be recorded when the import fails")
+	if len(f.imp.certs) != 0 {
+		t.Fatal("nothing may be recorded when the import fails")
+	}
+	f.now = f.now.Add(11 * time.Minute)
+	f.imp.err = nil
+	if err := f.r.Run(t.Context()); err != nil || len(f.imp.certs) != 1 {
+		t.Fatalf("the next pass must issue it: %v, %d", err, len(f.imp.certs))
 	}
 }
 
@@ -345,62 +421,55 @@ func TestOptOutByContainer(t *testing.T) {
 	}
 }
 
-type fakeFinder struct {
-	found *infisical.Existing
-	err   error
-	calls int
-	cn    string
-	app   string
-}
-
-func (f *fakeFinder) FindCertificate(_ context.Context, cn, app string) (*infisical.Existing, error) {
-	f.calls++
-	f.cn, f.app = cn, app
-	return f.found, f.err
-}
-
-func existing(f *fixture, cn string, validFor time.Duration) *infisical.Existing {
-	return &infisical.Existing{
-		ID: "existing-1", SerialNumber: "0d", CommonName: cn, HasPrivateKey: true,
+func seed(f *fixture, id, cn string, validFor time.Duration) {
+	f.imp.certs = append(f.imp.certs, infisical.Existing{
+		ID: id, SerialNumber: "0d", CommonName: cn, HasPrivateKey: true,
 		AltNames: "DNS:" + cn, NotAfter: f.now.Add(validFor),
-	}
+	})
 }
 
-func TestAdoptsACertificateAlreadyInCertManager(t *testing.T) {
+func TestUsesTheCertificateAlreadyInCertManager(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	fd := &fakeFinder{found: existing(f, "web.example.lan", 400*24*time.Hour)}
-	f.r.Finder = fd
-	if err := f.r.Run(t.Context()); err != nil {
-		t.Fatal(err)
+	seed(f, "existing-1", "web.example.lan", 400*24*time.Hour)
+	for i := 0; i < 3; i++ {
+		if err := f.r.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if f.e.calls != 0 || len(f.imp.reqs) != 0 {
 		t.Fatal("nothing may be issued when a valid certificate already exists")
 	}
-	if fd.cn != "web.example.lan" || fd.app != "app-default" {
-		t.Fatalf("searched %q in %q", fd.cn, fd.app)
-	}
-	e, ok := f.r.State.Get("web.example.lan")
-	if !ok || e.CertificateID != "existing-1" {
-		t.Fatalf("the certificate must be recorded in the state: %+v", e)
-	}
-	// Recorded: the next pass does not even search again.
-	if err := f.r.Run(t.Context()); err != nil || fd.calls != 1 || f.e.calls != 0 {
-		t.Fatalf("second pass: calls=%d issued=%d err=%v", fd.calls, f.e.calls, err)
+	if f.imp.searches != 1 {
+		t.Fatalf("searches=%d: a certificate found valid is not searched again before it must be renewed", f.imp.searches)
 	}
 }
 
-func TestDoesNotAdoptWhatCannotBeReused(t *testing.T) {
+func TestIsIdempotentAcrossRestarts(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 1 {
+		t.Fatalf("first pass: %v issued=%d", err, f.e.calls)
+	}
+	for i := 0; i < 3; i++ {
+		f.restart() // no state file: the new process finds the certificate in Cert Manager
+		if err := f.r.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.e.calls != 1 || len(f.imp.certs) != 1 {
+		t.Fatalf("issued=%d certificates=%d, the passes after the first must change nothing", f.e.calls, len(f.imp.certs))
+	}
+}
+
+func TestIssuesAgainWhenTheCertificateCannotBeUsed(t *testing.T) {
 	cases := map[string]func(*infisical.Existing){
-		"expires soon":        func(e *infisical.Existing) { e.NotAfter = e.NotAfter.Add(-395 * 24 * time.Hour) },
-		"no private key":      func(e *infisical.Existing) { e.HasPrivateKey = false },
-		"other names covered": func(e *infisical.Existing) { e.CommonName, e.AltNames = "other.example.lan", "DNS:other.example.lan" },
+		"expires soon":   func(e *infisical.Existing) { e.NotAfter = e.NotAfter.Add(-395 * 24 * time.Hour) },
+		"no private key": func(e *infisical.Existing) { e.HasPrivateKey = false },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, web("web", "web.example.lan", nil))
-			ex := existing(f, "web.example.lan", 400*24*time.Hour)
-			mutate(ex)
-			f.r.Finder = &fakeFinder{found: ex}
+			seed(f, "existing-1", "web.example.lan", 400*24*time.Hour)
+			mutate(&f.imp.certs[0])
 			if err := f.r.Run(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -411,17 +480,36 @@ func TestDoesNotAdoptWhatCannotBeReused(t *testing.T) {
 	}
 }
 
-func TestIssuesWhenNothingExistsInCertManager(t *testing.T) {
-	f := newFixture(t, web("web", "web.example.lan", nil))
-	f.r.Finder = &fakeFinder{}
+func TestIssuesAgainWhenANameIsAdded(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", map[string]string{"certweaver.san": "alias.example.lan"}))
+	seed(f, "existing-1", "web.example.lan", 400*24*time.Hour) // covers web.example.lan only
 	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 1 {
 		t.Fatalf("issued=%d err=%v", f.e.calls, err)
 	}
+	if len(f.e.lastDNS) != 2 {
+		t.Fatalf("the new certificate must carry both names: %v", f.e.lastDNS)
+	}
+	// And it is stable afterwards.
+	f.restart()
+	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 1 {
+		t.Fatalf("second pass issued again: %d %v", f.e.calls, err)
+	}
 }
 
-func TestSearchErrorSkipsInsteadOfDuplicating(t *testing.T) {
+func TestOnlyTheCertificatesOfTheSameNameAndApplicationCount(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	f.r.Finder = &fakeFinder{err: errors.New("Infisical HTTP 500")}
+	seed(f, "other-name", "other.example.lan", 400*24*time.Hour)
+	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 1 {
+		t.Fatalf("issued=%d err=%v", f.e.calls, err)
+	}
+	if f.imp.certs[1].CommonName != "web.example.lan" {
+		t.Fatalf("unexpected certificates: %+v", f.imp.certs)
+	}
+}
+
+func TestSearchErrorIssuesNothing(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.imp.findErr = errors.New("Infisical HTTP 500")
 	if err := f.r.Run(t.Context()); err == nil {
 		t.Fatal("the failure must be reported")
 	}
@@ -430,27 +518,36 @@ func TestSearchErrorSkipsInsteadOfDuplicating(t *testing.T) {
 	}
 }
 
-func TestSearchNotAllowedFallsBackToIssuing(t *testing.T) {
-	f := newFixture(t, web("a", "a.example.lan", nil), web("b", "b.example.lan", nil))
-	fd := &fakeFinder{err: fmt.Errorf("%w: 403", infisical.ErrSearchUnavailable)}
-	f.r.Finder = fd
-	if err := f.r.Run(t.Context()); err != nil {
-		t.Fatal(err)
+func TestSearchNotAllowedIsAnErrorNotADuplicate(t *testing.T) {
+	f := newFixture(t, web("a", "a.example.lan", nil))
+	f.imp.findErr = fmt.Errorf("%w: 403", infisical.ErrSearchUnavailable)
+	err := f.r.Run(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "read access") {
+		t.Fatalf("expected an explicit error, got %v", err)
 	}
-	if f.e.calls != 2 || fd.calls != 1 {
-		t.Fatalf("issued=%d searches=%d (the search must be abandoned after the first refusal)", f.e.calls, fd.calls)
+	if f.e.calls != 0 {
+		t.Fatal("without the search every pass would issue a new certificate")
 	}
 }
 
-func TestDryRunReportsWhatWouldBeAdoptedWithoutRecording(t *testing.T) {
-	f := newFixture(t, web("web", "web.example.lan", nil))
+func TestDryRunWithCertManagerReportsWithoutChanging(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil), web("other", "other.example.lan", nil))
+	seed(f, "existing-1", "web.example.lan", 400*24*time.Hour)
 	f.r.DryRun = true
-	f.r.Finder = &fakeFinder{found: existing(f, "web.example.lan", 400*24*time.Hour)}
+	f.r.Deleter = f.imp
 	if err := f.r.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := f.r.State.Get("web.example.lan"); ok {
-		t.Fatal("a dry-run must not write the state")
+	if f.e.calls != 0 || len(f.imp.reqs) != 0 || len(f.imp.deleted) != 0 {
+		t.Fatal("a dry-run changes nothing")
+	}
+}
+
+func TestDryRunWithoutCertManagerCredentials(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.r.DryRun, f.r.Finder = true, nil
+	if err := f.r.Run(t.Context()); err != nil || f.e.calls != 0 {
+		t.Fatalf("err=%v issued=%d", err, f.e.calls)
 	}
 }
 
@@ -468,20 +565,6 @@ func TestCoversNames(t *testing.T) {
 	}
 }
 
-type fakeDeleter struct {
-	deleted []string
-	fail    map[string]bool
-	pending bool
-}
-
-func (f *fakeDeleter) DeleteCertificate(_ context.Context, id string) (bool, error) {
-	if f.fail[id] {
-		return false, errors.New("Infisical HTTP 500")
-	}
-	f.deleted = append(f.deleted, id)
-	return f.pending, nil
-}
-
 // renewed issues a certificate, moves the clock into the renewal window and runs another pass.
 func renewed(t *testing.T, f *fixture) {
 	t.Helper()
@@ -495,88 +578,93 @@ func renewed(t *testing.T, f *fixture) {
 	}
 }
 
+func TestRenewalKeepsTheOldCertificateByDefault(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	renewed(t, f)
+	if len(f.imp.certs) != 2 || len(f.imp.deleted) != 0 {
+		t.Fatalf("certificates=%d deleted=%v", len(f.imp.certs), f.imp.deleted)
+	}
+}
+
 func TestRenewalDeletesTheReplacedCertificate(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	d := &fakeDeleter{}
-	f.r.Deleter = d
+	f.r.Deleter = f.imp
 	renewed(t, f)
 	if len(f.imp.reqs) != 2 {
 		t.Fatalf("expected a renewal, imports=%d", len(f.imp.reqs))
 	}
-	if len(d.deleted) != 1 || d.deleted[0] != "cert-1" {
-		t.Fatalf("the first certificate must be deleted, got %v", d.deleted)
+	if len(f.imp.deleted) != 1 || f.imp.deleted[0] != "cert-1" {
+		t.Fatalf("the first certificate must be deleted, got %v", f.imp.deleted)
 	}
-	e, _ := f.r.State.Get("web.example.lan")
-	if e.CertificateID != "cert-2" || len(e.Replaced) != 0 {
-		t.Fatalf("state after deletion: %+v", e)
-	}
-}
-
-func TestNothingIsDeletedWithoutTheOption(t *testing.T) {
-	f := newFixture(t, web("web", "web.example.lan", nil))
-	renewed(t, f)
-	e, _ := f.r.State.Get("web.example.lan")
-	if len(e.Replaced) != 0 {
-		t.Fatalf("no list of replaced certificates without DELETE_REPLACED: %+v", e)
+	if len(f.imp.certs) != 1 || f.imp.certs[0].ID != "cert-2" {
+		t.Fatalf("only the new certificate remains: %+v", f.imp.certs)
 	}
 }
 
 func TestFailedDeletionIsRetriedNextPass(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	d := &fakeDeleter{fail: map[string]bool{"cert-1": true}}
-	f.r.Deleter = d
+	f.r.Deleter = f.imp
+	f.imp.delFail = map[string]bool{"cert-1": true}
 	renewed(t, f)
-	e, _ := f.r.State.Get("web.example.lan")
-	if e.CertificateID != "cert-2" || len(e.Replaced) != 1 || e.Replaced[0] != "cert-1" {
-		t.Fatalf("the failed deletion must stay in the state, the new certificate stays in use: %+v", e)
+	if len(f.imp.certs) != 2 {
+		t.Fatal("the failed deletion leaves the old certificate, the new one stays in use")
 	}
-	d.fail = nil
+	f.imp.delFail = nil
+	f.now = f.now.Add(time.Minute)
+	f.restart() // nothing is remembered: the old certificate is simply found again
 	if err := f.r.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	e, _ = f.r.State.Get("web.example.lan")
-	if len(d.deleted) != 1 || d.deleted[0] != "cert-1" || len(e.Replaced) != 0 {
-		t.Fatalf("retry: deleted=%v state=%+v", d.deleted, e)
-	}
-	if len(f.imp.reqs) != 2 {
-		t.Fatal("a failed deletion must not cause a new issuance")
+	if len(f.imp.certs) != 1 || f.imp.certs[0].ID != "cert-2" || len(f.imp.reqs) != 2 {
+		t.Fatalf("retry: certificates=%+v imports=%d", f.imp.certs, len(f.imp.reqs))
 	}
 }
 
-func TestDeletionWaitingForApprovalIsNotRetried(t *testing.T) {
+func TestDeletionWaitingForApprovalIsNotAskedTwice(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	d := &fakeDeleter{pending: true}
-	f.r.Deleter = d
+	f.r.Deleter = f.imp
+	f.imp.pending = true
 	renewed(t, f)
+	f.now = f.now.Add(61 * 24 * time.Hour) // the second certificate is due too: another pass searches again
+	f.e.notAfter = f.now.Add(90 * 24 * time.Hour)
 	if err := f.r.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(d.deleted) != 1 {
-		t.Fatalf("the request is already made, it must not be sent again: %v", d.deleted)
+	seen := map[string]int{}
+	for _, id := range f.imp.deleted {
+		seen[id]++
+	}
+	if seen["cert-1"] != 1 {
+		t.Fatalf("the request for cert-1 is already made, it must not be sent again: %v", f.imp.deleted)
 	}
 }
 
-func TestAdoptedCertificateIsDeletedWhenItIsReplaced(t *testing.T) {
+func TestDuplicatesAreCleanedWhenACertificateIsInUse(t *testing.T) {
 	f := newFixture(t, web("web", "web.example.lan", nil))
-	d := &fakeDeleter{}
-	f.r.Deleter = d
-	f.r.Finder = &fakeFinder{found: existing(f, "web.example.lan", 45*24*time.Hour+time.Hour)}
-	renewed(t, f)
-	if len(d.deleted) != 1 || d.deleted[0] != "existing-1" {
-		t.Fatalf("the adopted certificate is replaced then deleted: %v", d.deleted)
-	}
-}
-
-func TestDryRunNeverDeletes(t *testing.T) {
-	f := newFixture(t, web("web", "web.example.lan", nil))
-	d := &fakeDeleter{}
-	f.r.Deleter = d
+	f.r.Deleter = f.imp
+	seed(f, "old", "web.example.lan", 100*24*time.Hour)
+	seed(f, "newest", "web.example.lan", 400*24*time.Hour)
+	seed(f, "other", "other.example.lan", 400*24*time.Hour)
 	if err := f.r.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	f.r.DryRun = true
-	f.now = f.now.Add(70 * 24 * time.Hour)
-	if err := f.r.Run(t.Context()); err != nil || len(d.deleted) != 0 {
-		t.Fatalf("deleted=%v err=%v", d.deleted, err)
+	if f.e.calls != 0 {
+		t.Fatal("a valid certificate exists: nothing to issue")
+	}
+	if len(f.imp.deleted) != 1 || f.imp.deleted[0] != "old" {
+		t.Fatalf("only the older duplicate of the same name goes: %v", f.imp.deleted)
+	}
+}
+
+func TestNothingIsDeletedWhenNoCertificateIsUsable(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	f.r.Deleter = f.imp
+	f.e.err = errors.New("CA unavailable")
+	seed(f, "expiring", "web.example.lan", 5*24*time.Hour)
+	if err := f.r.Run(t.Context()); err == nil {
+		t.Fatal("expected the issuance error")
+	}
+	if len(f.imp.deleted) != 0 {
+		t.Fatalf("the only certificate left must stay when the renewal fails: %v", f.imp.deleted)
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/forgelab-me/certweaver/internal/infisical"
 	"github.com/forgelab-me/certweaver/internal/labels"
 	"github.com/forgelab-me/certweaver/internal/pki"
-	"github.com/forgelab-me/certweaver/internal/state"
 )
 
 type Lister interface {
@@ -45,14 +44,15 @@ type Importer interface {
 	ImportCertificate(ctx context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error)
 }
 
+// Finder lists the active certificates of Cert Manager with a given common name. Cert Manager is the only
+// record of what exists: certweaver keeps no state file, so every pass starts from what it finds there.
+type Finder interface {
+	FindCertificates(ctx context.Context, commonName, applicationID string) ([]infisical.Existing, error)
+}
+
 // Deleter removes a certificate from Cert Manager (optional, DELETE_REPLACED).
 type Deleter interface {
 	DeleteCertificate(ctx context.Context, id string) (pending bool, err error)
-}
-
-// Finder looks for a certificate already present in Cert Manager (optional).
-type Finder interface {
-	FindCertificate(ctx context.Context, commonName, applicationID string) (*infisical.Existing, error)
 }
 
 type Reconciler struct {
@@ -60,13 +60,12 @@ type Reconciler struct {
 	Sources  []Source // additional sources, e.g. compose files read from Git
 	Enroller Enroller
 	Importer Importer
-	// Finder lets a certificate missing from the state be adopted when Cert Manager already holds a
-	// valid one (state lost, certificate imported by hand) instead of issuing a duplicate. Optional.
+	// Finder is required, except with DryRun (without Infisical credentials the dry-run cannot tell what
+	// Cert Manager holds).
 	Finder Finder
-	// Deleter, when set, deletes the certificate a renewal replaces. A failed deletion is retried on the
-	// next passes; it never prevents the new certificate from being used.
+	// Deleter, when set, deletes the certificates replaced by the one in use: every other active certificate
+	// with the same common name in the same application. A failed deletion is retried on the next passes.
 	Deleter Deleter
-	State   *state.Store
 	Log     *slog.Logger
 
 	// Domains restricts the names deduced from Traefik rules of containers (and compose files)
@@ -80,9 +79,18 @@ type Reconciler struct {
 	DryRun             bool
 	Now                func() time.Time // replaceable in tests
 
-	mu             sync.Mutex
-	lastFail       map[string]time.Time
-	searchDisabled bool
+	mu       sync.Mutex
+	lastFail map[string]time.Time
+	// fresh remembers, in memory only, until when a certificate was found valid, so that the events of a busy
+	// host do not search Cert Manager again and again. Losing it only costs one search.
+	fresh map[string]freshEntry
+	// asked remembers the deletions that wait for an approval, so they are not requested again.
+	asked map[string]bool
+}
+
+type freshEntry struct {
+	hash  string
+	until time.Time
 }
 
 type desired struct {
@@ -97,12 +105,19 @@ func (r *Reconciler) now() time.Time {
 	return time.Now()
 }
 
-// Run does one full pass. An error on one certificate does not prevent the others.
+// Run does one full pass. An error on one certificate does not prevent the others. A pass is idempotent:
+// running it twice in a row changes nothing the second time.
 func (r *Reconciler) Run(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.lastFail == nil {
 		r.lastFail = map[string]time.Time{}
+	}
+	if r.fresh == nil {
+		r.fresh = map[string]freshEntry{}
+	}
+	if r.asked == nil {
+		r.asked = map[string]bool{}
 	}
 
 	var errs []error
@@ -134,47 +149,101 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 	sort.Strings(keys)
 
-	now := r.now()
 	for _, key := range keys {
 		d := wanted[key]
-		log := r.Log.With("cn", d.spec.CN, "origin", d.origin)
-
-		r.purge(ctx, key, log)
-		reason, need := r.needsIssue(key, d.spec, now)
-		if !need {
-			log.Debug("certificate up to date")
-			continue
-		}
-		if reason == "new certificate" {
-			adopted, err := r.adopt(ctx, key, d.spec, now, log)
-			if err != nil {
-				log.Error("looking for an existing certificate failed, retrying later", "err", err)
-				errs = append(errs, fmt.Errorf("%s: %w", d.spec.CN, err))
-				continue
-			}
-			if adopted {
-				continue
-			}
-		}
-		if t, failed := r.lastFail[key]; failed && now.Sub(t) < r.RetryAfter {
-			log.Debug("recent failure, retrying later", "retry_in", r.RetryAfter-now.Sub(t))
-			continue
-		}
-		if r.DryRun {
-			log.Info("dry-run: a certificate is needed, no call made", "reason", reason,
-				"template", d.spec.Template, "application", d.spec.Application)
-			continue
-		}
-		log.Info("issuing certificate", "reason", reason, "template", d.spec.Template)
-		if err := r.issue(ctx, key, d.spec, log); err != nil {
-			r.lastFail[key] = now
-			log.Error("issuance failed", "err", err)
+		if err := r.ensure(ctx, key, d.spec, r.Log.With("cn", d.spec.CN, "origin", d.origin)); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", d.spec.CN, err))
-			continue
 		}
-		delete(r.lastFail, key)
 	}
 	return errors.Join(errs...)
+}
+
+// ensure makes sure Cert Manager holds a valid certificate for the spec: it reuses the one it finds, or
+// issues one, then (DELETE_REPLACED) deletes the others.
+func (r *Reconciler) ensure(ctx context.Context, key string, spec labels.Spec, log *slog.Logger) error {
+	now := r.now()
+	if f, ok := r.fresh[key]; ok && f.hash == spec.Hash() && now.Before(f.until) {
+		log.Debug("certificate up to date")
+		return nil
+	}
+	if r.Finder == nil {
+		if r.DryRun {
+			log.Info("dry-run: Cert Manager is not consulted (no Infisical credentials), the certificate would be "+
+				"looked up there and issued if missing", "template", spec.Template, "application", spec.Application)
+			return nil
+		}
+		return errors.New("no way to look into Cert Manager")
+	}
+
+	found, err := r.Finder.FindCertificates(ctx, spec.CN, spec.Application)
+	if errors.Is(err, infisical.ErrSearchUnavailable) {
+		// Without the search we cannot know what exists, and issuing blindly would duplicate the certificate
+		// on every pass.
+		return fmt.Errorf("cannot look into Cert Manager: grant the Infisical identity certificate read access (%w)", err)
+	}
+	if err != nil {
+		return err // transient: nothing is issued, the next pass retries
+	}
+
+	current, reason := pick(found, spec, now, r.RenewBefore)
+	if current != nil {
+		r.fresh[key] = freshEntry{hash: spec.Hash(), until: current.NotAfter.Add(-r.RenewBefore)}
+		if r.DryRun {
+			log.Info("dry-run: a valid certificate is in Cert Manager, nothing to issue",
+				"certificate_id", current.ID, "not_after", current.NotAfter.Format("2006-01-02"))
+			return nil
+		}
+		log.Debug("certificate up to date", "certificate_id", current.ID)
+		r.purge(ctx, current.ID, found, log)
+		return nil
+	}
+
+	if t, failed := r.lastFail[key]; failed && now.Sub(t) < r.RetryAfter {
+		log.Debug("recent failure, retrying later", "retry_in", r.RetryAfter-now.Sub(t))
+		return nil
+	}
+	if r.DryRun {
+		log.Info("dry-run: a certificate is needed, no call made", "reason", reason,
+			"template", spec.Template, "application", spec.Application)
+		return nil
+	}
+	log.Info("issuing certificate", "reason", reason, "template", spec.Template)
+	id, notAfter, err := r.issue(ctx, spec, log)
+	if err != nil {
+		r.lastFail[key] = now
+		log.Error("issuance failed", "err", err)
+		return err
+	}
+	delete(r.lastFail, key)
+	r.fresh[key] = freshEntry{hash: spec.Hash(), until: notAfter.Add(-r.RenewBefore)}
+	r.purge(ctx, id, found, log)
+	return nil
+}
+
+// pick returns the certificate to keep among those found: the valid one that expires last. Without one
+// it says why a new certificate is needed.
+func pick(found []infisical.Existing, spec labels.Spec, now time.Time, renewBefore time.Duration) (*infisical.Existing, string) {
+	if len(found) == 0 {
+		return nil, "no certificate in Cert Manager"
+	}
+	var best *infisical.Existing
+	var why string
+	for i := range found {
+		c := &found[i]
+		switch {
+		case !c.HasPrivateKey:
+			why = "the certificate in Cert Manager has no private key"
+		case !coversNames(c, spec):
+			why = "the certificate in Cert Manager does not cover the wanted names"
+		case c.NotAfter.Sub(now) < renewBefore:
+			why = fmt.Sprintf("expires on %s", c.NotAfter.Format("2006-01-02"))
+		default:
+			if best == nil || c.NotAfter.After(best.NotAfter) {
+				best = c
+			}
+		}
+	}
+	return best, why
 }
 
 // dockerWants turns the labelled containers into wants (one certificate per container, the CN
@@ -242,29 +311,16 @@ func (r *Reconciler) collect(wants []Want) map[string]desired {
 	return out
 }
 
-func (r *Reconciler) needsIssue(key string, spec labels.Spec, now time.Time) (string, bool) {
-	e, ok := r.State.Get(key)
-	switch {
-	case !ok:
-		return "new certificate", true
-	case e.SpecHash != spec.Hash():
-		return "parameters changed", true
-	case e.NotAfter.Sub(now) < r.RenewBefore:
-		return fmt.Sprintf("expires on %s", e.NotAfter.Format("2006-01-02")), true
-	}
-	return "", false
-}
-
-func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, log *slog.Logger) error {
+func (r *Reconciler) issue(ctx context.Context, spec labels.Spec, log *slog.Logger) (string, time.Time, error) {
 	keyPEM, csrPEM, err := pki.Generate(pki.Request{
 		CommonName: spec.CN, DNSNames: spec.DNSNames, IPs: spec.IPs, KeyType: spec.KeyType,
 	})
 	if err != nil {
-		return err
+		return "", time.Time{}, err
 	}
 	res, err := r.Enroller.Enroll(ctx, csrPEM, spec.Template)
 	if err != nil {
-		return fmt.Errorf("ADCS enrollment: %w", err)
+		return "", time.Time{}, fmt.Errorf("ADCS enrollment: %w", err)
 	}
 	for _, w := range res.Warnings {
 		log.Warn("ADCS warning", "msg", w)
@@ -277,118 +333,37 @@ func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, lo
 		ApplicationID:  spec.Application,
 	})
 	if err != nil {
-		return err
-	}
-
-	entry := state.Entry{
-		SpecHash: spec.Hash(), CertificateID: imp.CertificateID, Serial: res.Serial,
-		NotAfter: res.NotAfter, IssuedAt: r.now(),
-	}
-	if old, ok := r.State.Get(key); ok {
-		if r.Deleter != nil {
-			entry.Replaced = old.Replaced
-			if old.CertificateID != "" && old.CertificateID != imp.CertificateID {
-				entry.Replaced = append(entry.Replaced, old.CertificateID)
-			}
-		} else if old.CertificateID != "" {
-			log.Info("the previous certificate is still in Cert Manager, delete it if you no longer need it "+
-				"(or set DELETE_REPLACED=true)", "old_certificate_id", old.CertificateID)
-		}
-	}
-	if err := r.State.Put(key, entry); err != nil {
-		// The certificate is already in Infisical: report it, the next pass will issue a new one.
-		return fmt.Errorf("saving the state: %w", err)
+		return "", time.Time{}, err
 	}
 	log.Info("certificate issued and imported", "certificate_id", imp.CertificateID,
 		"not_after", res.NotAfter.Format(time.RFC3339), "serial", res.Serial)
-	r.purge(ctx, key, log)
-	return nil
+	return imp.CertificateID, res.NotAfter, nil
 }
 
-// purge deletes from Cert Manager the certificates replaced by the current one. Only certificates that
-// certweaver itself issued or adopted and then replaced are ever deleted. Failures are logged and retried
-// on the next pass.
-func (r *Reconciler) purge(ctx context.Context, key string, log *slog.Logger) {
+// purge deletes from Cert Manager every certificate of the list except the one in use: they are the
+// certificates the one in use replaced (earlier renewals, duplicates). A failed deletion is retried on the
+// next pass since the certificate is found again.
+func (r *Reconciler) purge(ctx context.Context, keep string, found []infisical.Existing, log *slog.Logger) {
 	if r.Deleter == nil || r.DryRun {
 		return
 	}
-	e, ok := r.State.Get(key)
-	if !ok || len(e.Replaced) == 0 {
-		return
-	}
-	var left []string
-	for _, id := range e.Replaced {
-		if id == e.CertificateID {
-			continue // never delete the certificate in use
+	for _, c := range found {
+		if c.ID == keep || r.asked[c.ID] {
+			continue
 		}
-		pending, err := r.Deleter.DeleteCertificate(ctx, id)
+		pending, err := r.Deleter.DeleteCertificate(ctx, c.ID)
 		if err != nil {
-			log.Warn("could not delete the replaced certificate, retrying later", "certificate_id", id, "err", err)
-			left = append(left, id)
+			log.Warn("could not delete the replaced certificate, retrying later", "certificate_id", c.ID, "err", err)
 			continue
 		}
 		if pending {
-			log.Info("deletion of the replaced certificate waits for approval in Cert Manager", "certificate_id", id)
+			r.asked[c.ID] = true
+			log.Info("deletion of the replaced certificate waits for approval in Cert Manager", "certificate_id", c.ID)
 			continue
 		}
-		log.Info("replaced certificate deleted from Cert Manager", "certificate_id", id)
+		log.Info("replaced certificate deleted from Cert Manager", "certificate_id", c.ID,
+			"not_after", c.NotAfter.Format("2006-01-02"))
 	}
-	e.Replaced = left
-	if err := r.State.Put(key, e); err != nil {
-		log.Warn("saving the state failed", "err", err)
-	}
-}
-
-// adopt records a certificate already present in Cert Manager instead of issuing a new one. It returns
-// true when the certificate is covered (so nothing must be issued). A failure other than "search not
-// allowed" is returned: issuing blindly could duplicate a certificate that exists.
-func (r *Reconciler) adopt(ctx context.Context, key string, spec labels.Spec, now time.Time, log *slog.Logger) (bool, error) {
-	if r.Finder == nil || r.searchDisabled {
-		return false, nil
-	}
-	ex, err := r.Finder.FindCertificate(ctx, spec.CN, spec.Application)
-	if errors.Is(err, infisical.ErrSearchUnavailable) {
-		r.searchDisabled = true
-		log.Warn("cannot search Cert Manager, existing certificates will not be adopted "+
-			"(grant the identity certificate read access, or set ADOPT_EXISTING=false)", "err", err)
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if ex == nil {
-		return false, nil
-	}
-	if !ex.HasPrivateKey {
-		log.Info("a certificate exists in Cert Manager but without its private key, issuing a new one",
-			"certificate_id", ex.ID)
-		return false, nil
-	}
-	if !coversNames(ex, spec) {
-		log.Info("a certificate exists in Cert Manager but does not cover the wanted names, issuing a new one",
-			"certificate_id", ex.ID, "alt_names", ex.AltNames)
-		return false, nil
-	}
-	if ex.NotAfter.Sub(now) < r.RenewBefore {
-		log.Info("a certificate exists in Cert Manager but expires too soon, issuing a new one",
-			"certificate_id", ex.ID, "not_after", ex.NotAfter.Format("2006-01-02"))
-		return false, nil
-	}
-	if r.DryRun {
-		log.Info("dry-run: already in Cert Manager, it would be adopted (no certificate issued)",
-			"certificate_id", ex.ID, "not_after", ex.NotAfter.Format("2006-01-02"))
-		return true, nil
-	}
-	err = r.State.Put(key, state.Entry{
-		SpecHash: spec.Hash(), CertificateID: ex.ID, Serial: ex.SerialNumber,
-		NotAfter: ex.NotAfter, IssuedAt: now,
-	})
-	if err != nil {
-		return false, fmt.Errorf("saving the state: %w", err)
-	}
-	log.Info("certificate already in Cert Manager, adopted (nothing issued)",
-		"certificate_id", ex.ID, "not_after", ex.NotAfter.Format(time.RFC3339), "serial", ex.SerialNumber)
-	return true, nil
 }
 
 // coversNames reports whether the existing certificate carries every name of the spec. Infisical returns

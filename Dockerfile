@@ -17,6 +17,5 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/certweaver /certweaver
 # /data must belong to the nonroot user (65532) for a named volume to be writable.
 COPY --from=build --chown=65532:65532 /out/data /data
-ENV STATE_PATH=/data/state.json
 VOLUME ["/data"]
 ENTRYPOINT ["/certweaver"]

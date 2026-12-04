@@ -70,25 +70,25 @@ Login works but the identity has no import permission on the target **applicatio
 [Infisical setup](setup-infisical.md#3-give-the-identity-the-right-to-import). Also check
 `INFISICAL_APPLICATION_ID` / the `certweaver.application` label points to the application you configured.
 
-## `cannot search Cert Manager, existing certificates will not be adopted`
+## `cannot look into Cert Manager`
 
-The identity may not read certificates, so certweaver cannot check what Cert Manager already holds. Grant it
-certificate read access on the application ([Infisical setup](setup-infisical.md#3-give-the-identity-the-right-to-import)),
-or set `ADOPT_EXISTING=false` to silence the warning. Until then a name missing from `/data/state.json` is
-issued again, which creates a second certificate under the same name.
+The Infisical identity may not read certificates. certweaver keeps no state file and relies on Cert Manager to
+know what already exists, so without read access it issues nothing (it would create a new certificate at every
+pass). Grant the identity certificate read access on the application
+([Infisical setup](setup-infisical.md#3-give-the-identity-the-right-to-import)).
 
-## A certificate is not issued although it is missing from `state.json`
+## A certificate is not issued although it should be
 
-That is the adoption at work: a valid certificate with the same common name, covering the wanted names, with
-its private key and more than `RENEW_BEFORE` left, already exists in Cert Manager. certweaver records it
-(`certificate already in Cert Manager, adopted`) and issues nothing. To force a new one, delete the old
-certificate in Cert Manager, or set `ADOPT_EXISTING=false`.
+A valid certificate with the same common name already exists in Cert Manager (private key present, all wanted
+names covered, more than `RENEW_BEFORE` left): certweaver uses it and issues nothing, whoever imported it.
+To force a new one, delete the old certificate in Cert Manager. Changing only the template or the key type of
+a service does not reissue a valid certificate.
 
 ## `could not delete the replaced certificate`
 
 Only with `DELETE_REPLACED=true`. The identity probably lacks the permission to delete certificates on the
 application (`403`); grant it ([Infisical setup](setup-infisical.md#deleting-replaced-certificates-optional)).
-The new certificate is already in use, and the deletion is retried on every pass until it succeeds.
+The new certificate is already in use, and the deletion is retried at every pass until it succeeds.
 
 ## Nothing happens for a container
 
@@ -128,10 +128,11 @@ networking:
 - Overlapping subnets between a Docker network and your LAN. Check `docker network inspect` and set a
   non-overlapping `default-address-pools` in `daemon.json`.
 
-## `permission denied` on `/data/state.json`
+## `permission denied` on `/data/git`
 
-The image runs as user `65532`. A named volume is initialised with the right owner; a **bind mount** must be
-writable by that user (`chown 65532:65532 ./data`).
+Only for the Git source. The image runs as user `65532`. A named volume is initialised with the right owner;
+a **bind mount** must be writable by that user (`chown 65532:65532 ./data`). certweaver writes nothing else to
+`/data`: there is no state file.
 
 ## Docker events not received
 

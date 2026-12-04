@@ -22,7 +22,6 @@ import (
 	"github.com/forgelab-me/certweaver/internal/labels"
 	"github.com/forgelab-me/certweaver/internal/reconcile"
 	"github.com/forgelab-me/certweaver/internal/stacks"
-	"github.com/forgelab-me/certweaver/internal/state"
 )
 
 // version is set at build time: -ldflags "-X main.version=1.2.3".
@@ -61,14 +60,8 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	st, err := state.Open(cfg.StatePath)
-	if err != nil {
-		log.Error("state", "err", err)
-		os.Exit(2)
-	}
-
 	rec := &reconcile.Reconciler{
-		State: st, Log: log,
+		Log:             log,
 		DefaultTemplate: cfg.ADCSTemplate, DefaultApplication: cfg.InfisicalApplication,
 		Domains: cfg.Domains, RenewBefore: cfg.RenewBefore, RetryAfter: cfg.RetryAfter, DryRun: cfg.DryRun,
 	}
@@ -89,8 +82,8 @@ func main() {
 	}
 	if cfg.DryRun {
 		log.Warn("DRY_RUN mode: nothing will be issued")
-		// The search only reads: with Infisical credentials, the dry-run also tells what would be adopted.
-		if cfg.AdoptExisting && cfg.InfisicalClientID != "" && cfg.InfisicalClientSecret != "" {
+		// The search only reads: with Infisical credentials, the dry-run also tells what Cert Manager holds.
+		if cfg.InfisicalClientID != "" && cfg.InfisicalClientSecret != "" {
 			rec.Finder = infisical.New(cfg.InfisicalURL, cfg.InfisicalClientID, cfg.InfisicalClientSecret)
 		}
 	} else {
@@ -102,9 +95,7 @@ func main() {
 		rec.Enroller = adcs.New(cfg.ADCSURL, cfg.ADCSUser, cfg.ADCSPassword, cfg.ADCSAuth, pool, nil)
 		ic := infisical.New(cfg.InfisicalURL, cfg.InfisicalClientID, cfg.InfisicalClientSecret)
 		rec.Importer = ic
-		if cfg.AdoptExisting {
-			rec.Finder = ic
-		}
+		rec.Finder = ic
 		if cfg.DeleteReplaced {
 			rec.Deleter = ic
 		}

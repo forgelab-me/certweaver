@@ -27,30 +27,38 @@ permission is the most common failure: the API answers `403 You are not allowed 
 even though login works. Add the identity to the application with a role that includes certificate import
 (or a custom role with that permission).
 
-The identity should also be allowed to **read certificates** on that application. certweaver uses it
-(`POST /api/v1/cert-manager/certificates/search`) to adopt a certificate that already exists in Cert Manager
-under the same name, instead of issuing a duplicate when its state file does not know it (state volume lost,
-certificate imported by hand). Without that permission the search is skipped with a warning and certweaver
-behaves as before; `ADOPT_EXISTING=false` turns the search off.
+The identity must also be allowed to **read certificates** on that application. certweaver keeps **no state
+file**: Cert Manager is its only record. At each pass it looks for the certificate of each wanted name
+(`POST /api/v1/cert-manager/certificates/search`), uses the valid one it finds (private key present, all wanted
+names covered, more than `RENEW_BEFORE` left) and issues one only when there is none. Without read access it
+cannot know what exists, so it refuses to issue and reports the error rather than creating a new certificate
+at every pass.
+
+This makes it idempotent: a certificate imported by hand, or issued by a previous run, is simply found; a
+lost volume or a restart changes nothing.
+
+Changing only the template or the key type of a service does not reissue an existing valid certificate
+(Cert Manager does not tell which template it came from). Delete the certificate in Cert Manager to force a new
+one, or wait for its renewal.
 
 ## Deleting replaced certificates (optional)
 
 Every renewal imports a new certificate, and the old one stays in Cert Manager. With short-lived templates
-(30 days, for example) they pile up. `DELETE_REPLACED=true` deletes the replaced certificate right after
-the new one is imported and recorded (`DELETE /api/v1/cert-manager/certificates/{id}`).
+(30 days, for example) they pile up. `DELETE_REPLACED=true` deletes them (`DELETE /api/v1/cert-manager/certificates/{id}`).
 
+- **What is deleted:** every other *active* certificate with exactly the same common name, in the same
+  application, as the certificate in use (the valid one that expires last). That includes certificates
+  imported by hand under the same name. It never deletes a certificate with another name, and it deletes
+  nothing while no valid certificate is in use (a failed renewal leaves the old one alone).
 - The identity needs the permission to **delete certificates** on the application.
-- Only certificates that certweaver issued or adopted, and then replaced, are deleted: never one it does not
-  track, and never the one in use.
 - Infisical deletes the certificate **and its private key**; the entry stays in the inventory with a
   *deleted* status. The certificate is **not revoked**.
 - If a deletion approval policy covers the certificate, Infisical answers that it is waiting for approval:
-  certweaver logs it and does not ask again.
-- A failed deletion is logged and retried on the next passes (the list lives in `/data/state.json`); it never
+  certweaver logs it and does not ask again until it restarts.
+- A failed deletion is logged and simply retried at the next pass (the certificate is found again); it never
   prevents the new certificate from being used.
-- Anything that still serves the old certificate (an application that does not reload, a deployment that
-  has not picked up the new one yet) keeps working until it is replaced, but can no longer fetch the old
-  one from Cert Manager. Leave the option off if consumers pin a certificate ID.
+- Anything that still serves the old certificate keeps working until it is replaced, but can no longer fetch
+  the old one from Cert Manager. Leave the option off if consumers pin a certificate ID.
 
 ## 4. Test
 

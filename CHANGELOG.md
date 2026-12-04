@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.4.0] - 2026-12-03
+
+### Changed
+
+- **No more state file.** Cert Manager is the only record: at each pass certweaver searches it for the
+  certificate of every wanted name, uses the valid one it finds (private key present, all wanted names
+  covered, more than `RENEW_BEFORE` left) and issues one only when there is none. A pass is idempotent: a
+  restart, a lost volume or a certificate imported by hand changes nothing. A search result is remembered in
+  memory until the certificate must be renewed, so a busy Docker host does not query Infisical on every event.
+- The Infisical identity **must be able to read certificates**. Without it certweaver issues nothing and
+  reports the error (it would otherwise create a certificate at every pass).
+- `DELETE_REPLACED=true` now deletes every other active certificate with the same common name in the same
+  application as the one in use, and only while a valid certificate is in use. A failed deletion is retried at
+  the next pass because the certificate is found again.
+- A change of template or key type alone no longer reissues a valid certificate (Cert Manager does not tell
+  where it came from): delete the certificate to force a new one. A missing name still does.
+
+### Removed
+
+- `STATE_PATH` and `ADOPT_EXISTING` (adoption is now how everything works). They are ignored, with a warning
+  in the log. `/data` only holds the Git checkouts now; `/data/state.json` can be deleted.
+
 ## [0.3.0] - 2026-12-03
 
 ### Security
@@ -84,7 +108,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
   proxy.
 
-[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/forgelab-me/certweaver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/forgelab-me/certweaver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...v0.1.1

@@ -21,8 +21,8 @@ certweaver handles sensitive material, so please keep these points in mind when 
   them as Docker secrets (`*_FILE`) and use a dedicated, least-privilege account.
 - For the Git source, use a **read-only deploy key** and a `known_hosts` file (host keys are always
   verified). certweaver only clones and fetches; it only parses the compose files, nothing is executed.
-- Private keys are generated in memory and sent to Infisical over HTTPS; they are not stored in the state
-  file.
+- Private keys are generated in memory and sent to Infisical over HTTPS; they are never written to disk
+  (certweaver keeps no state file).
 - The Docker API must be reached through a read-only proxy (see `compose.yaml`), never through a writable
   socket.
 - Never include credentials, tokens or private keys in an issue or a log excerpt. The `-v` trace of `-check`
