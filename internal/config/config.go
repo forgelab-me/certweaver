@@ -51,6 +51,7 @@ type Config struct {
 	ResyncInterval time.Duration
 	RetryAfter     time.Duration
 	DryRun         bool
+	DeleteReplaced bool // delete the certificate a renewal replaces from Cert Manager
 	AdoptExisting  bool // reuse a valid certificate already in Cert Manager instead of issuing a new one
 	LogLevel       string
 }
@@ -142,6 +143,13 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.ADCSAuth != "ntlm" && c.ADCSAuth != "basic" {
 		errs = append(errs, fmt.Errorf("ADCS_AUTH: invalid value %q (ntlm or basic)", c.ADCSAuth))
+	}
+	if v := get("DELETE_REPLACED", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DELETE_REPLACED: invalid value %q", v))
+		}
+		c.DeleteReplaced = b
 	}
 	c.AdoptExisting = true
 	if v := get("ADOPT_EXISTING", ""); v != "" {

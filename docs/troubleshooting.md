@@ -46,6 +46,11 @@ not use them to judge the credentials.
 
 ## `the CA refused the request`
 
+If the message mentions `0x80094800`, the CA does not offer the template you asked for: it is not published
+on this CA (`certsrv.msc` > *Certificate Templates* > *New* > *Certificate Template to Issue*), or the name is
+wrong. Use the template's *name* (no spaces, e.g. `WebServer30Days`), not its display name. `-check` lists the
+templates the account can request. `0x80094811` means the account has no *Enroll* permission on the template.
+
 The message includes the text of the CA's answer. Common causes:
 
 - *The request is not allowed by the template*: key size or algorithm not permitted (try `certweaver.key`
@@ -78,6 +83,12 @@ That is the adoption at work: a valid certificate with the same common name, cov
 its private key and more than `RENEW_BEFORE` left, already exists in Cert Manager. certweaver records it
 (`certificate already in Cert Manager, adopted`) and issues nothing. To force a new one, delete the old
 certificate in Cert Manager, or set `ADOPT_EXISTING=false`.
+
+## `could not delete the replaced certificate`
+
+Only with `DELETE_REPLACED=true`. The identity probably lacks the permission to delete certificates on the
+application (`403`); grant it ([Infisical setup](setup-infisical.md#deleting-replaced-certificates-optional)).
+The new certificate is already in use, and the deletion is retried on every pass until it succeeds.
 
 ## Nothing happens for a container
 

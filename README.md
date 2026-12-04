@@ -180,6 +180,7 @@ if it is missing and the variable is set, the variable is used (with a warning).
 | `RESYNC_INTERVAL` | `1h` | Full check, on top of the Docker events. |
 | `RETRY_AFTER` | `10m` | Pause before retrying a failed issuance. |
 | `STATE_PATH` | `/data/state.json` | State file (no private keys). Keep `/data` on a volume. |
+| `DELETE_REPLACED` | `false` | After a renewal, delete the certificate it replaces from Cert Manager (its private key goes with it; it is not revoked). Only certificates certweaver issued or adopted are ever deleted. Needs delete permission, see [Infisical setup](docs/setup-infisical.md). |
 | `ADOPT_EXISTING` | `true` | Before issuing a certificate unknown to the state, look in Cert Manager for a valid one with the same name and reuse it instead of issuing a duplicate (needs certificate read access, see [Infisical setup](docs/setup-infisical.md)). |
 | `DRY_RUN` | `false` | Log what would be issued without calling the CA. With Infisical credentials it also reports what would be adopted from Cert Manager. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
@@ -227,7 +228,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ```sh
 docker build -t certweaver:dev .            # or: docker compose build (uses compose.override.yaml)
-go test -race ./...                          # Go 1.24+
+go test -race ./...                          # Go 1.26.10+
 ```
 
 ## License

@@ -5,7 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-03
+
+### Security
+
+- Build with Go 1.26 (`go 1.26.10` minimum) and upgrade `go-git` to 5.19.4, `go-billy` to 5.9.2,
+  `golang.org/x/crypto` to 0.59.0 and `golang.org/x/net` to 0.63.0, which fixes the HIGH vulnerabilities
+  reported by the container scan (Go standard library, `x/crypto/ssh`, `x/net`, `go-git`, `go-billy`).
+
+### Added
+
+- `DELETE_REPLACED=true` deletes the certificate a renewal replaces from Cert Manager, which keeps the
+  inventory clean with short-lived templates. Off by default. Only certificates certweaver issued or adopted
+  are deleted; failures are retried on the next passes, and a deletion held by an approval policy is not asked
+  twice. Needs the permission to delete certificates.
+
+### Changed
+
+- A request refused by the CA now reports the CA's own disposition message (request number and reason)
+  instead of the first 300 characters of the page, with a hint for the usual causes: template not published
+  on the CA (`0x80094800`) and missing Enroll permission (`0x80094811`).
 
 ## [0.2.0] - 2026-12-03
 
@@ -65,7 +84,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
   proxy.
 
-[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/forgelab-me/certweaver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/forgelab-me/certweaver/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/forgelab-me/certweaver/releases/tag/v0.1.0

@@ -4,10 +4,10 @@ Thanks for your interest in certweaver! Issues and pull requests are welcome.
 
 ## Development
 
-Go 1.24 or newer is required. Without a local Go toolchain, use Docker:
+Go 1.26.10 or newer is required. Without a local Go toolchain, use Docker:
 
 ```sh
-docker run --rm -v "$PWD:/src" -w /src golang:1.24 sh -c 'gofmt -l . && go vet ./... && go test -race ./...'
+docker run --rm -v "$PWD:/src" -w /src golang:1.26 sh -c 'gofmt -l . && go vet ./... && go test -race ./...'
 ```
 
 With Go installed:

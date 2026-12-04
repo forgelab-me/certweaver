@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -59,21 +60,33 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("Infisical HTTP %d: %s", e.Status, e.Message) }
 
 func (c *Client) post(ctx context.Context, path string, token string, in, out any) error {
-	b, err := json.Marshal(in)
-	if err != nil {
-		return err
+	_, err := c.request(ctx, http.MethodPost, path, token, in, out)
+	return err
+}
+
+// request sends a JSON request (no body when in is nil) and returns the HTTP status.
+func (c *Client) request(ctx context.Context, method, path string, token string, in, out any) (int, error) {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return 0, err
+		}
+		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -85,9 +98,12 @@ func (c *Client) post(ctx context.Context, path string, token string, in, out an
 		if json.Unmarshal(data, &e) == nil && e.Message != "" {
 			msg = e.Message
 		}
-		return &apiError{Status: resp.StatusCode, Message: msg}
+		return resp.StatusCode, &apiError{Status: resp.StatusCode, Message: msg}
 	}
-	return json.Unmarshal(data, out)
+	if out == nil {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, json.Unmarshal(data, out)
 }
 
 func (c *Client) login(ctx context.Context) (string, error) {
@@ -215,5 +231,34 @@ func (c *Client) FindCertificate(ctx context.Context, commonName, applicationID 
 		}
 		sort.SliceStable(found, func(i, j int) bool { return found[i].NotAfter.After(found[j].NotAfter) })
 		return &found[0], nil
+	}
+}
+
+// DeleteCertificate deletes a certificate and its private key from Cert Manager (it stays in the inventory
+// with a deleted status, and is not revoked). A certificate that is already gone counts as deleted.
+// pending is true when an approval policy of the application holds the deletion until it is approved.
+func (c *Client) DeleteCertificate(ctx context.Context, id string) (pending bool, err error) {
+	for attempt := 0; ; attempt++ {
+		tok, err := c.login(ctx)
+		if err != nil {
+			return false, err
+		}
+		status, err := c.request(ctx, http.MethodDelete, "/api/v1/cert-manager/certificates/"+url.PathEscape(id), tok, nil, nil)
+		var ae *apiError
+		if errors.As(err, &ae) {
+			switch ae.Status {
+			case http.StatusUnauthorized:
+				if attempt == 0 {
+					c.invalidate()
+					continue
+				}
+			case http.StatusNotFound:
+				return false, nil
+			}
+		}
+		if err != nil {
+			return false, fmt.Errorf("deleting certificate %s: %w", id, err)
+		}
+		return status == http.StatusAccepted, nil
 	}
 }

@@ -105,6 +105,9 @@ func main() {
 		if cfg.AdoptExisting {
 			rec.Finder = ic
 		}
+		if cfg.DeleteReplaced {
+			rec.Deleter = ic
+		}
 		if cfg.InfisicalApplication == "" {
 			log.Warn("INFISICAL_APPLICATION_ID is not set: without a certweaver.application label, the import targets no application")
 		}

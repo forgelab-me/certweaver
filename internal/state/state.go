@@ -18,6 +18,9 @@ type Entry struct {
 	Serial        string    `json:"serial"`
 	NotAfter      time.Time `json:"notAfter"`
 	IssuedAt      time.Time `json:"issuedAt"`
+	// Replaced lists the certificates this one replaced and that still have to be deleted from Cert
+	// Manager (DELETE_REPLACED); an entry leaves the list once its deletion succeeded.
+	Replaced []string `json:"replaced,omitempty"`
 }
 
 type Store struct {

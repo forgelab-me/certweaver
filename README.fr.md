@@ -180,6 +180,7 @@ est renseignée, la variable est utilisée (avec un avertissement).
 | `RESYNC_INTERVAL` | `1h` | Vérification complète, en plus des événements Docker. |
 | `RETRY_AFTER` | `10m` | Pause avant de réessayer une émission en échec. |
 | `STATE_PATH` | `/data/state.json` | Fichier d'état (sans clé privée). Gardez `/data` sur un volume. |
+| `DELETE_REPLACED` | `false` | Après un renouvellement, supprime de Cert Manager le certificat remplacé (sa clé privée avec lui ; il n'est pas révoqué). Seuls les certificats émis ou repris par certweaver sont supprimés. Demande le droit de suppression, voir [Infisical](docs/setup-infisical.md). |
 | `ADOPT_EXISTING` | `true` | Avant d'émettre un certificat inconnu de l'état, cherche dans Cert Manager un certificat valide du même nom et le reprend au lieu d'émettre un doublon (demande le droit de lecture des certificats, voir [Infisical](docs/setup-infisical.md)). |
 | `DRY_RUN` | `false` | Journalise ce qui serait émis sans appeler la CA. Avec les identifiants Infisical, indique aussi ce qui serait repris dans Cert Manager. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |

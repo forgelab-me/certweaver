@@ -45,6 +45,11 @@ type Importer interface {
 	ImportCertificate(ctx context.Context, r infisical.ImportRequest) (*infisical.ImportResult, error)
 }
 
+// Deleter removes a certificate from Cert Manager (optional, DELETE_REPLACED).
+type Deleter interface {
+	DeleteCertificate(ctx context.Context, id string) (pending bool, err error)
+}
+
 // Finder looks for a certificate already present in Cert Manager (optional).
 type Finder interface {
 	FindCertificate(ctx context.Context, commonName, applicationID string) (*infisical.Existing, error)
@@ -58,8 +63,11 @@ type Reconciler struct {
 	// Finder lets a certificate missing from the state be adopted when Cert Manager already holds a
 	// valid one (state lost, certificate imported by hand) instead of issuing a duplicate. Optional.
 	Finder Finder
-	State  *state.Store
-	Log    *slog.Logger
+	// Deleter, when set, deletes the certificate a renewal replaces. A failed deletion is retried on the
+	// next passes; it never prevents the new certificate from being used.
+	Deleter Deleter
+	State   *state.Store
+	Log     *slog.Logger
 
 	// Domains restricts the names deduced from Traefik rules of containers (and compose files)
 	// that do not say certweaver.enable. Empty: nothing is deduced without certweaver.enable.
@@ -131,6 +139,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		d := wanted[key]
 		log := r.Log.With("cn", d.spec.CN, "origin", d.origin)
 
+		r.purge(ctx, key, log)
 		reason, need := r.needsIssue(key, d.spec, now)
 		if !need {
 			log.Debug("certificate up to date")
@@ -271,13 +280,20 @@ func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, lo
 		return err
 	}
 
-	if old, ok := r.State.Get(key); ok && old.CertificateID != "" {
-		log.Info("the previous certificate is still in Cert Manager, delete it if you no longer need it",
-			"old_certificate_id", old.CertificateID)
-	}
 	entry := state.Entry{
 		SpecHash: spec.Hash(), CertificateID: imp.CertificateID, Serial: res.Serial,
 		NotAfter: res.NotAfter, IssuedAt: r.now(),
+	}
+	if old, ok := r.State.Get(key); ok {
+		if r.Deleter != nil {
+			entry.Replaced = old.Replaced
+			if old.CertificateID != "" && old.CertificateID != imp.CertificateID {
+				entry.Replaced = append(entry.Replaced, old.CertificateID)
+			}
+		} else if old.CertificateID != "" {
+			log.Info("the previous certificate is still in Cert Manager, delete it if you no longer need it "+
+				"(or set DELETE_REPLACED=true)", "old_certificate_id", old.CertificateID)
+		}
 	}
 	if err := r.State.Put(key, entry); err != nil {
 		// The certificate is already in Infisical: report it, the next pass will issue a new one.
@@ -285,7 +301,42 @@ func (r *Reconciler) issue(ctx context.Context, key string, spec labels.Spec, lo
 	}
 	log.Info("certificate issued and imported", "certificate_id", imp.CertificateID,
 		"not_after", res.NotAfter.Format(time.RFC3339), "serial", res.Serial)
+	r.purge(ctx, key, log)
 	return nil
+}
+
+// purge deletes from Cert Manager the certificates replaced by the current one. Only certificates that
+// certweaver itself issued or adopted and then replaced are ever deleted. Failures are logged and retried
+// on the next pass.
+func (r *Reconciler) purge(ctx context.Context, key string, log *slog.Logger) {
+	if r.Deleter == nil || r.DryRun {
+		return
+	}
+	e, ok := r.State.Get(key)
+	if !ok || len(e.Replaced) == 0 {
+		return
+	}
+	var left []string
+	for _, id := range e.Replaced {
+		if id == e.CertificateID {
+			continue // never delete the certificate in use
+		}
+		pending, err := r.Deleter.DeleteCertificate(ctx, id)
+		if err != nil {
+			log.Warn("could not delete the replaced certificate, retrying later", "certificate_id", id, "err", err)
+			left = append(left, id)
+			continue
+		}
+		if pending {
+			log.Info("deletion of the replaced certificate waits for approval in Cert Manager", "certificate_id", id)
+			continue
+		}
+		log.Info("replaced certificate deleted from Cert Manager", "certificate_id", id)
+	}
+	e.Replaced = left
+	if err := r.State.Put(key, e); err != nil {
+		log.Warn("saving the state failed", "err", err)
+	}
 }
 
 // adopt records a certificate already present in Cert Manager instead of issuing a new one. It returns

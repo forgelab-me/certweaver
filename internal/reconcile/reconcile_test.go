@@ -467,3 +467,116 @@ func TestCoversNames(t *testing.T) {
 		t.Fatal("without SAN data the common name alone is covered")
 	}
 }
+
+type fakeDeleter struct {
+	deleted []string
+	fail    map[string]bool
+	pending bool
+}
+
+func (f *fakeDeleter) DeleteCertificate(_ context.Context, id string) (bool, error) {
+	if f.fail[id] {
+		return false, errors.New("Infisical HTTP 500")
+	}
+	f.deleted = append(f.deleted, id)
+	return f.pending, nil
+}
+
+// renewed issues a certificate, moves the clock into the renewal window and runs another pass.
+func renewed(t *testing.T, f *fixture) {
+	t.Helper()
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(70 * 24 * time.Hour)
+	f.e.notAfter = f.now.Add(90 * 24 * time.Hour) // the renewed certificate is valid again
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenewalDeletesTheReplacedCertificate(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	d := &fakeDeleter{}
+	f.r.Deleter = d
+	renewed(t, f)
+	if len(f.imp.reqs) != 2 {
+		t.Fatalf("expected a renewal, imports=%d", len(f.imp.reqs))
+	}
+	if len(d.deleted) != 1 || d.deleted[0] != "cert-1" {
+		t.Fatalf("the first certificate must be deleted, got %v", d.deleted)
+	}
+	e, _ := f.r.State.Get("web.example.lan")
+	if e.CertificateID != "cert-2" || len(e.Replaced) != 0 {
+		t.Fatalf("state after deletion: %+v", e)
+	}
+}
+
+func TestNothingIsDeletedWithoutTheOption(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	renewed(t, f)
+	e, _ := f.r.State.Get("web.example.lan")
+	if len(e.Replaced) != 0 {
+		t.Fatalf("no list of replaced certificates without DELETE_REPLACED: %+v", e)
+	}
+}
+
+func TestFailedDeletionIsRetriedNextPass(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	d := &fakeDeleter{fail: map[string]bool{"cert-1": true}}
+	f.r.Deleter = d
+	renewed(t, f)
+	e, _ := f.r.State.Get("web.example.lan")
+	if e.CertificateID != "cert-2" || len(e.Replaced) != 1 || e.Replaced[0] != "cert-1" {
+		t.Fatalf("the failed deletion must stay in the state, the new certificate stays in use: %+v", e)
+	}
+	d.fail = nil
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e, _ = f.r.State.Get("web.example.lan")
+	if len(d.deleted) != 1 || d.deleted[0] != "cert-1" || len(e.Replaced) != 0 {
+		t.Fatalf("retry: deleted=%v state=%+v", d.deleted, e)
+	}
+	if len(f.imp.reqs) != 2 {
+		t.Fatal("a failed deletion must not cause a new issuance")
+	}
+}
+
+func TestDeletionWaitingForApprovalIsNotRetried(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	d := &fakeDeleter{pending: true}
+	f.r.Deleter = d
+	renewed(t, f)
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.deleted) != 1 {
+		t.Fatalf("the request is already made, it must not be sent again: %v", d.deleted)
+	}
+}
+
+func TestAdoptedCertificateIsDeletedWhenItIsReplaced(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	d := &fakeDeleter{}
+	f.r.Deleter = d
+	f.r.Finder = &fakeFinder{found: existing(f, "web.example.lan", 45*24*time.Hour+time.Hour)}
+	renewed(t, f)
+	if len(d.deleted) != 1 || d.deleted[0] != "existing-1" {
+		t.Fatalf("the adopted certificate is replaced then deleted: %v", d.deleted)
+	}
+}
+
+func TestDryRunNeverDeletes(t *testing.T) {
+	f := newFixture(t, web("web", "web.example.lan", nil))
+	d := &fakeDeleter{}
+	f.r.Deleter = d
+	if err := f.r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.r.DryRun = true
+	f.now = f.now.Add(70 * 24 * time.Hour)
+	if err := f.r.Run(t.Context()); err != nil || len(d.deleted) != 0 {
+		t.Fatalf("deleted=%v err=%v", d.deleted, err)
+	}
+}

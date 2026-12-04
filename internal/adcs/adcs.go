@@ -31,6 +31,9 @@ var (
 	reqIDRe = regexp.MustCompile(`(?i)ReqID=(\d+)`)
 	tagRe   = regexp.MustCompile(`(?s)<[^>]*>`)
 	spaceRe = regexp.MustCompile(`\s+`)
+	// "Your Request Id is 15. The disposition message is "Denied by Policy Module 0x80094800, ...""
+	dispositionRe = regexp.MustCompile(`(?i)Request Id is (\d+).*?disposition message is "(.*?)"\s*(?:\.|Contact|$)`)
+	hexCodeRe     = regexp.MustCompile(`0x8[0-9a-fA-F]{7}`)
 )
 
 type Result struct {
@@ -123,7 +126,7 @@ func (c *Client) Enroll(ctx context.Context, csrPEM []byte, template string) (*R
 		if strings.Contains(strings.ToLower(page), "certificate pending") {
 			return nil, ErrPending
 		}
-		return nil, fmt.Errorf("the CA refused the request: %s", snippet(page))
+		return nil, fmt.Errorf("the CA refused the request: %s", refusal(page))
 	}
 	reqID := m[1]
 
@@ -202,11 +205,35 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader) ([
 	return data, nil
 }
 
+// refusal explains a page answering a refused request: the disposition message the CA gives, when the
+// page has one, with a hint for the usual causes. Otherwise the start of the page.
+func refusal(page string) string {
+	text := plainText(page)
+	m := dispositionRe.FindStringSubmatch(text)
+	if m == nil {
+		return snippet(page)
+	}
+	msg := fmt.Sprintf("request %s denied: %s", m[1], strings.TrimSpace(m[2]))
+	switch strings.ToLower(hexCodeRe.FindString(m[2])) {
+	case "0x80094800":
+		msg += " (the CA does not offer this template: publish it on the CA in certsrv.msc > Certificate " +
+			"Templates, and use its template name, not its display name; `-check` lists what the account can request)"
+	case "0x80094811":
+		msg += " (the account has no Enroll permission on this template)"
+	}
+	return msg
+}
+
+func plainText(page string) string {
+	s := html.UnescapeString(tagRe.ReplaceAllString(page, " "))
+	return strings.TrimSpace(spaceRe.ReplaceAllString(s, " "))
+}
+
 func snippet(page string) string {
 	s := html.UnescapeString(tagRe.ReplaceAllString(page, " "))
 	s = strings.TrimSpace(spaceRe.ReplaceAllString(s, " "))
-	if len(s) > 300 {
-		s = s[:300] + "…"
+	if len(s) > 600 {
+		s = s[:600] + "…"
 	}
 	return s
 }

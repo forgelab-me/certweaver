@@ -234,3 +234,26 @@ func TestEnrollRequiresTemplate(t *testing.T) {
 		t.Fatal("expected an error without a template")
 	}
 }
+
+func TestRefusalExtractsTheDispositionMessage(t *testing.T) {
+	page := `<html><body><b>Certificate Request Denied</b><p>Your certificate request was denied.</p>
+		<p>Your Request Id is 15.</p><p>The disposition message is "Denied by Policy Module  0x80094800,
+		The request was for a certificate template that is not supported by the Certificate Services policy module."
+		</p><p>Contact the administrator of the CA for more information.</p></body></html>`
+	got := refusal(page)
+	for _, want := range []string{"request 15 denied", "Denied by Policy Module", "not supported by the Certificate Services",
+		"does not offer this template", "template name, not its display name"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "Contact the administrator") {
+		t.Errorf("the trailing boilerplate must be dropped: %q", got)
+	}
+	if got := refusal(`<p>Your Request Id is 7. The disposition message is "Denied by Policy Module 0x80094811, no".</p>`); !strings.Contains(got, "Enroll permission") {
+		t.Errorf("permission hint missing: %q", got)
+	}
+	if got := refusal("<p>Something else entirely</p>"); got != "Something else entirely" {
+		t.Errorf("fallback: %q", got)
+	}
+}

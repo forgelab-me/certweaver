@@ -158,3 +158,39 @@ func TestFindCertificateErrors(t *testing.T) {
 		t.Fatalf("a 500 is a real failure: %v", err)
 	}
 }
+
+func deleteServer(t *testing.T, status int, gotPath, gotMethod *string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/universal-auth/login" {
+			fmt.Fprint(w, `{"accessToken":"tok","expiresIn":7200}`)
+			return
+		}
+		*gotPath, *gotMethod = r.URL.Path, r.Method
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"message":"no"}`, http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"message":"x","status":"pending_approval","certificate":{}}`)
+	}))
+}
+
+func TestDeleteCertificate(t *testing.T) {
+	for _, tc := range []struct {
+		status      int
+		wantPending bool
+		wantErr     bool
+	}{{200, false, false}, {202, true, false}, {404, false, false}, {403, false, true}, {500, false, true}} {
+		var path, method string
+		srv := deleteServer(t, tc.status, &path, &method)
+		pending, err := NewWithClient(srv.URL, "cid", "sec", srv.Client()).DeleteCertificate(t.Context(), "id-1")
+		srv.Close()
+		if pending != tc.wantPending || (err != nil) != tc.wantErr {
+			t.Errorf("%d: pending=%v err=%v", tc.status, pending, err)
+		}
+		if method != http.MethodDelete || path != "/api/v1/cert-manager/certificates/id-1" {
+			t.Errorf("%d: %s %s", tc.status, method, path)
+		}
+	}
+}
