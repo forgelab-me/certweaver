@@ -86,6 +86,23 @@ type Reconciler struct {
 	fresh map[string]freshEntry
 	// asked remembers the deletions that wait for an approval, so they are not requested again.
 	asked map[string]bool
+	// lastErr is why the last issuance of a key failed, for the API (see EnsureCertificate).
+	lastErr map[string]string
+
+	// AllowedApplications, when set, restricts the Cert Manager applications the API may target.
+	AllowedApplications []string
+
+	jobMu sync.Mutex
+	jobs  map[string]*apiJob
+}
+
+// ensureResult is what ensureDetailed learned: whether Cert Manager holds a valid certificate for the key
+// after the call (found or just issued), or why nothing was attempted.
+type ensureResult struct {
+	Valid     bool
+	NotAfter  time.Time
+	Throttled bool   // a recent failure: nothing was attempted
+	Reason    string // the recent failure
 }
 
 type freshEntry struct {
@@ -110,15 +127,7 @@ func (r *Reconciler) now() time.Time {
 func (r *Reconciler) Run(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lastFail == nil {
-		r.lastFail = map[string]time.Time{}
-	}
-	if r.fresh == nil {
-		r.fresh = map[string]freshEntry{}
-	}
-	if r.asked == nil {
-		r.asked = map[string]bool{}
-	}
+	r.initLocked()
 
 	var errs []error
 	var wants []Want
@@ -158,31 +167,53 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// initLocked creates the maps. The caller holds r.mu.
+func (r *Reconciler) initLocked() {
+	if r.lastFail == nil {
+		r.lastFail = map[string]time.Time{}
+	}
+	if r.fresh == nil {
+		r.fresh = map[string]freshEntry{}
+	}
+	if r.asked == nil {
+		r.asked = map[string]bool{}
+	}
+	if r.lastErr == nil {
+		r.lastErr = map[string]string{}
+	}
+}
+
 // ensure makes sure Cert Manager holds a valid certificate for the spec: it reuses the one it finds, or
 // issues one, then (DELETE_REPLACED) deletes the others.
 func (r *Reconciler) ensure(ctx context.Context, key string, spec labels.Spec, log *slog.Logger) error {
+	_, err := r.ensureDetailed(ctx, key, spec, log)
+	return err
+}
+
+// ensureDetailed is ensure, and tells what it found. The caller holds r.mu.
+func (r *Reconciler) ensureDetailed(ctx context.Context, key string, spec labels.Spec, log *slog.Logger) (ensureResult, error) {
 	now := r.now()
 	if f, ok := r.fresh[key]; ok && f.hash == spec.Hash() && now.Before(f.until) {
 		log.Debug("certificate up to date")
-		return nil
+		return ensureResult{Valid: true, NotAfter: f.until.Add(r.RenewBefore)}, nil
 	}
 	if r.Finder == nil {
 		if r.DryRun {
 			log.Info("dry-run: Cert Manager is not consulted (no Infisical credentials), the certificate would be "+
 				"looked up there and issued if missing", "template", spec.Template, "application", spec.Application)
-			return nil
+			return ensureResult{}, nil
 		}
-		return errors.New("no way to look into Cert Manager")
+		return ensureResult{}, errors.New("no way to look into Cert Manager")
 	}
 
 	found, err := r.Finder.FindCertificates(ctx, spec.CN, spec.Application)
 	if errors.Is(err, infisical.ErrSearchUnavailable) {
 		// Without the search we cannot know what exists, and issuing blindly would duplicate the certificate
 		// on every pass.
-		return fmt.Errorf("cannot look into Cert Manager: grant the Infisical identity certificate read access (%w)", err)
+		return ensureResult{}, fmt.Errorf("cannot look into Cert Manager: grant the Infisical identity certificate read access (%w)", err)
 	}
 	if err != nil {
-		return err // transient: nothing is issued, the next pass retries
+		return ensureResult{}, err // transient: nothing is issued, the next pass retries
 	}
 
 	current, reason := pick(found, spec, now, r.RenewBefore)
@@ -191,33 +222,35 @@ func (r *Reconciler) ensure(ctx context.Context, key string, spec labels.Spec, l
 		if r.DryRun {
 			log.Info("dry-run: a valid certificate is in Cert Manager, nothing to issue",
 				"certificate_id", current.ID, "not_after", current.NotAfter.Format("2006-01-02"))
-			return nil
+			return ensureResult{Valid: true, NotAfter: current.NotAfter}, nil
 		}
 		log.Debug("certificate up to date", "certificate_id", current.ID)
 		r.purge(ctx, current.ID, found, log)
-		return nil
+		return ensureResult{Valid: true, NotAfter: current.NotAfter}, nil
 	}
 
 	if t, failed := r.lastFail[key]; failed && now.Sub(t) < r.RetryAfter {
 		log.Debug("recent failure, retrying later", "retry_in", r.RetryAfter-now.Sub(t))
-		return nil
+		return ensureResult{Throttled: true, Reason: r.lastErr[key]}, nil
 	}
 	if r.DryRun {
 		log.Info("dry-run: a certificate is needed, no call made", "reason", reason,
 			"template", spec.Template, "application", spec.Application)
-		return nil
+		return ensureResult{}, nil
 	}
 	log.Info("issuing certificate", "reason", reason, "template", spec.Template)
 	id, notAfter, err := r.issue(ctx, spec, log)
 	if err != nil {
 		r.lastFail[key] = now
+		r.lastErr[key] = err.Error()
 		log.Error("issuance failed", "err", err)
-		return err
+		return ensureResult{}, err
 	}
 	delete(r.lastFail, key)
+	delete(r.lastErr, key)
 	r.fresh[key] = freshEntry{hash: spec.Hash(), until: notAfter.Add(-r.RenewBefore)}
 	r.purge(ctx, id, found, log)
-	return nil
+	return ensureResult{Valid: true, NotAfter: notAfter}, nil
 }
 
 // pick returns the certificate to keep among those found: the valid one that expires last. Without one

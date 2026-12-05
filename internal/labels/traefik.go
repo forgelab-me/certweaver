@@ -17,6 +17,9 @@ type Options struct {
 	Domains []string
 }
 
+// Allows reports whether a name is one of Domains (or below one). With no Domains nothing is allowed.
+func (o Options) Allows(name string) bool { return o.allowed(name) }
+
 func (o Options) allowed(name string) bool {
 	name = strings.ToLower(name)
 	for _, d := range o.Domains {

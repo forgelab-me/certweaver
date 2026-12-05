@@ -14,6 +14,9 @@ import (
 	"unicode"
 )
 
+// minAPITokenLen is the shortest API token accepted: a short one can be guessed.
+const minAPITokenLen = 24
+
 type Config struct {
 	DockerEnabled bool // watch running containers (default true)
 	DockerHost    string
@@ -41,6 +44,15 @@ type Config struct {
 	ADCSCABundle string // PEM file with your CA certificate, to trust the HTTPS of /certsrv
 	ADCSTemplate string // default template (can be overridden by a label)
 	ADCSAuth     string // "ntlm" (default) or "basic" (HTTPS only, must be enabled in IIS)
+
+	// The API: another program asks for a certificate by name (API_ENABLED).
+	APIEnabled      bool
+	APIListen       string        // API_LISTEN
+	APIToken        string        // secret: API_TOKEN or API_TOKEN_FILE
+	APITLSCertFile  string        // API_TLS_CERT_FILE, with API_TLS_KEY_FILE: HTTPS instead of HTTP
+	APITLSKeyFile   string        // API_TLS_KEY_FILE
+	APIApplications []string      // API_APPLICATIONS: applications it may import into (default: INFISICAL_APPLICATION_ID)
+	APIWait         time.Duration // API_WAIT: how long a call waits for an issuance before answering "pending"
 
 	// Warnings are things worth logging that do not stop the start (a secret file missing while the
 	// plain variable is set, ...).
@@ -140,8 +152,39 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 		c.DockerEnabled = b
 	}
-	if !c.DockerEnabled && c.GitRepos == "" {
-		errs = append(errs, errors.New("nothing to watch: DOCKER_ENABLED=false and GIT_REPOS is empty"))
+	if v := get("API_ENABLED", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("API_ENABLED: invalid value %q", v))
+		}
+		c.APIEnabled = b
+	}
+	if !c.DockerEnabled && c.GitRepos == "" && !c.APIEnabled {
+		errs = append(errs, errors.New("nothing to watch: DOCKER_ENABLED=false, GIT_REPOS is empty and API_ENABLED is not set"))
+	}
+	if c.APIEnabled {
+		c.APIListen = get("API_LISTEN", ":8088")
+		c.APIToken = secret("API_TOKEN")
+		c.APITLSCertFile = get("API_TLS_CERT_FILE", "")
+		c.APITLSKeyFile = get("API_TLS_KEY_FILE", "")
+		c.APIWait = dur("API_WAIT", "2s")
+		c.APIApplications = splitList(getenv("API_APPLICATIONS"))
+		if len(c.APIApplications) == 0 && c.InfisicalApplication != "" {
+			c.APIApplications = []string{c.InfisicalApplication}
+		}
+		if len(c.APIToken) < minAPITokenLen {
+			errs = append(errs, fmt.Errorf("API_TOKEN (or API_TOKEN_FILE) is required with API_ENABLED, at least %d characters "+
+				"(for example the output of: openssl rand -hex 32)", minAPITokenLen))
+		}
+		if (c.APITLSCertFile == "") != (c.APITLSKeyFile == "") {
+			errs = append(errs, errors.New("API_TLS_CERT_FILE and API_TLS_KEY_FILE go together"))
+		}
+		if len(c.Domains) == 0 {
+			errs = append(errs, errors.New("DOMAINS is required with API_ENABLED: it is the list of names the API may issue for"))
+		}
+		if c.ADCSTemplate == "" {
+			errs = append(errs, errors.New("ADCS_TEMPLATE is required with API_ENABLED: the API has no label to take a template from"))
+		}
 	}
 	if c.ADCSAuth != "ntlm" && c.ADCSAuth != "basic" {
 		errs = append(errs, fmt.Errorf("ADCS_AUTH: invalid value %q (ntlm or basic)", c.ADCSAuth))
@@ -159,6 +202,9 @@ func Load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, fmt.Errorf("DRY_RUN: invalid value %q", v))
 		}
 		c.DryRun = b
+	}
+	if c.DryRun && c.APIEnabled {
+		errs = append(errs, errors.New("API_ENABLED and DRY_RUN cannot be used together: the API exists to issue"))
 	}
 
 	// In dry-run mode neither the CA nor Infisical is contacted, so their settings are not required.

@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- **API** (`API_ENABLED=true`): `POST /v1/certificates/ensure` makes sure Cert Manager holds a valid certificate
+  for a name, issuing it if needed, so that a caller such as Wharf can ask for a certificate when a deployment
+  needs it, instead of certweaver reading containers or Git repositories to find the names. It reuses the
+  existing look-up, enrollment and import, stays stateless, answers `ready`, `pending` (issuance in progress,
+  ask again), `failed` or `refused`, and issues only for names within `DOMAINS` and applications within
+  `API_APPLICATIONS`. Bearer token required (`API_TOKEN`), optional HTTPS. See [docs/api.md](docs/api.md).
+- With the API, `DOCKER_ENABLED=false` and no `GIT_REPOS` is a valid setup: no Docker socket, no SSH key, no
+  clone.
+
 ## [0.4.1] - 2026-12-04
 
 ### Security

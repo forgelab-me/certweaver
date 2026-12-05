@@ -139,6 +139,72 @@ func TestGitSettings(t *testing.T) {
 	}
 }
 
+func apiEnv(extra map[string]string) map[string]string {
+	m := map[string]string{
+		"API_ENABLED": "true", "API_TOKEN": strings.Repeat("t", 32), "DOMAINS": "example.lan",
+		"DOCKER_ENABLED": "false", "ADCS_TEMPLATE": "WebServer", "INFISICAL_APPLICATION_ID": "app-1",
+		"INFISICAL_CLIENT_ID": "id", "INFISICAL_CLIENT_SECRET": "secret",
+		"ADCS_URL": "https://ca.example.lan/certsrv", "ADCS_USERNAME": "svc", "ADCS_PASSWORD": "pw",
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return m
+}
+
+func TestAPIAlone(t *testing.T) {
+	c, err := Load(env(apiEnv(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.APIEnabled || c.APIListen != ":8088" || c.APIWait != 2*time.Second ||
+		len(c.APIApplications) != 1 || c.APIApplications[0] != "app-1" {
+		t.Fatalf("%+v", c)
+	}
+	if c, err = Load(env(apiEnv(map[string]string{"API_APPLICATIONS": "a, b", "API_LISTEN": ":9000", "API_WAIT": "5s"}))); err != nil ||
+		len(c.APIApplications) != 2 || c.APIListen != ":9000" || c.APIWait != 5*time.Second {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestAPIIsOffByDefault(t *testing.T) {
+	c, err := Load(env(map[string]string{"DRY_RUN": "true"}))
+	if err != nil || c.APIEnabled || c.APIToken != "" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestAPIRefusesAnUnsafeSetup(t *testing.T) {
+	for name, c := range map[string]struct {
+		extra map[string]string
+		want  string
+	}{
+		"no token":        {map[string]string{"API_TOKEN": ""}, "API_TOKEN"},
+		"short token":     {map[string]string{"API_TOKEN": "short"}, "at least"},
+		"no domains":      {map[string]string{"DOMAINS": ""}, "DOMAINS is required"},
+		"no template":     {map[string]string{"ADCS_TEMPLATE": ""}, "ADCS_TEMPLATE is required"},
+		"tls cert only":   {map[string]string{"API_TLS_CERT_FILE": "/c.pem"}, "go together"},
+		"dry run":         {map[string]string{"DRY_RUN": "true"}, "DRY_RUN"},
+		"invalid enabled": {map[string]string{"API_ENABLED": "maybe"}, "API_ENABLED"},
+	} {
+		_, err := Load(env(apiEnv(c.extra)))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, expected an error containing %q", name, err, c.want)
+		}
+	}
+}
+
+func TestAPITokenFromFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte(strings.Repeat("f", 40)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(env(apiEnv(map[string]string{"API_TOKEN": "", "API_TOKEN_FILE": p})))
+	if err != nil || c.APIToken != strings.Repeat("f", 40) {
+		t.Fatalf("%q %v", c.APIToken, err)
+	}
+}
+
 func TestDockerEnabledByDefaultAndNothingToWatch(t *testing.T) {
 	c, err := Load(env(map[string]string{"DRY_RUN": "true"}))
 	if err != nil || !c.DockerEnabled || c.GitPollInterval != time.Minute {

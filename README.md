@@ -181,6 +181,12 @@ if it is missing and the variable is set, the variable is used (with a warning).
 | `RENEW_BEFORE` | `30d` | Renew when less than this remains before expiry (`d`, `h`, `m` suffixes). |
 | `RESYNC_INTERVAL` | `1h` | Full check, on top of the Docker events. |
 | `RETRY_AFTER` | `10m` | Pause before retrying a failed issuance. |
+| `API_ENABLED` | `false` | Serve the [API](docs/api.md): another program asks for a certificate by name, instead of certweaver finding the names in containers or Git. Needs `API_TOKEN`, `DOMAINS` and `ADCS_TEMPLATE`. |
+| `API_TOKEN` / `API_TOKEN_FILE` | | Bearer token every API call must carry (24 characters or more). Secret: prefer the `_FILE` form. |
+| `API_LISTEN` | `:8088` | Address the API listens on. |
+| `API_TLS_CERT_FILE`, `API_TLS_KEY_FILE` | | Serve the API over HTTPS. Without them it is plain HTTP: keep it on a private network. |
+| `API_APPLICATIONS` | `INFISICAL_APPLICATION_ID` | Cert Manager applications the API may import into (comma separated). |
+| `API_WAIT` | `2s` | How long an API call waits for an issuance before answering `pending`. |
 | `DELETE_REPLACED` | `false` | Delete from Cert Manager every other active certificate with the same name in the same application as the one in use (old renewals, duplicates). Their private keys go with them; they are not revoked. Needs delete permission, see [Infisical setup](docs/setup-infisical.md). |
 | `DRY_RUN` | `false` | Log what would be issued without calling the CA. With Infisical credentials it also reads Cert Manager, to tell what already exists. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |

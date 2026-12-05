@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/forgelab-me/certweaver/internal/adcs"
+	"github.com/forgelab-me/certweaver/internal/api"
 	"github.com/forgelab-me/certweaver/internal/config"
 	"github.com/forgelab-me/certweaver/internal/dockerwatch"
 	"github.com/forgelab-me/certweaver/internal/infisical"
@@ -113,6 +114,21 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if cfg.APIEnabled {
+		rec.AllowedApplications = cfg.APIApplications
+		srv := &api.Server{Token: cfg.APIToken, Ensurer: rec, Wait: cfg.APIWait, Version: version, Log: log}
+		if cfg.APITLSCertFile == "" {
+			log.Warn("the API speaks plain HTTP (API_TLS_CERT_FILE is not set): keep it on a private network")
+		}
+		log.Info("API enabled", "listen", cfg.APIListen, "tls", cfg.APITLSCertFile != "",
+			"domains", cfg.Domains, "applications", cfg.APIApplications)
+		go func() {
+			if err := srv.Serve(ctx, cfg.APIListen, cfg.APITLSCertFile, cfg.APITLSKeyFile); err != nil {
+				log.Error("API stopped", "err", err)
+				stop() // an API that cannot listen is a certweaver that cannot do its job
+			}
+		}()
 	}
 	run(ctx, log, dock, rec, cfg)
 }
