@@ -228,7 +228,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ```sh
 docker build -t certweaver:dev .            # or: docker compose build (uses compose.override.yaml)
-go test -race ./...                          # Go 1.26.10+
+go test -race ./...                          # Go 1.26.11+
 ```
 
 ## License

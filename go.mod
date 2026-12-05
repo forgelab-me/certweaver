@@ -1,6 +1,6 @@
 module github.com/forgelab-me/certweaver
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/forgelab-me/ntlmcbt v0.1.0
