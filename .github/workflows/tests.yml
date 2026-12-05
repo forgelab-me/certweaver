@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # A new advisory can hit the dependencies without any commit: rerun govulncheck weekly.
+    - cron: "23 5 * * 1"
 
 permissions:
   contents: read
@@ -20,5 +23,9 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: go vet
         run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: go test
         run: go test -race -count=1 ./...

@@ -4,10 +4,20 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # These modules move together: one PR instead of one per module.
+      go-git:
+        patterns:
+          - "github.com/go-git/*"
+          - "github.com/pjbgf/*"
+          - "golang.org/x/*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /
     schedule:
