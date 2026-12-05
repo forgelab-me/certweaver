@@ -27,7 +27,8 @@ Infisical, as a PEM pair or a PFX, whenever it needs one.
 
 ## Features
 
-- Two sources, usable together or alone:
+- Three sources, usable together or alone:
+  - **A file of certificates you write**, in the manner of Kubernetes objects (`kind: Certificate`): the list is the policy, reviewed in Git, and certweaver needs no Docker access and no Git client. See [Certificates file](docs/certificates-file.md).
   - **Docker labels** on running containers: `certweaver.enable`, `certweaver.cn`, `certweaver.san`, or simply a Traefik `Host(...)` rule for the domains you list in `DOMAINS`.
   - **Compose files in Git** (read-only deploy key): the certificate exists *before* the stack is deployed, which matters for a container that needs its certificate to start. One certificate per name, deduced from Traefik `Host(...)` rules. See [Git source](docs/git-source.md).
 - Works with the **free Infisical plan**: the paid AD CS connector is not needed, certweaver does the
@@ -98,6 +99,29 @@ Infisical, as a PEM pair or a PFX, whenever it needs one.
    ```
 
 certweaver logs the issuance and the certificate shows up in Infisical Cert Manager.
+
+### From a file you write
+
+The most direct way to have a certificate before the application exists: list the certificates in a file.
+
+```yaml
+apiVersion: certweaver/v1
+kind: Certificate
+metadata:
+  name: blog
+spec:
+  commonName: blog.lab.local
+  dnsNames: [www.blog.lab.local]
+```
+
+```sh
+# .env
+CERTIFICATES_PATH=/etc/certweaver/certificates.yaml   # mount the file there
+DOCKER_ENABLED=false                                     # nothing else to watch
+```
+
+No Docker socket, no Git access, no SSH key. A complete stack is in [examples/file-source](examples/file-source/);
+the format is in [docs/certificates-file.md](docs/certificates-file.md).
 
 ### From Git instead (before the containers exist)
 
@@ -171,6 +195,8 @@ if it is missing and the variable is set, the variable is used (with a warning).
 | `INFISICAL_APPLICATION_ID` | – | Default Cert Manager application (UUID). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker API (use the socket proxy: `tcp://socket-proxy:2375`). |
 | `DOCKER_ENABLED` | `true` | `false` to work from Git only, without any Docker access. |
+| `CERTIFICATES_PATH` | – | A file, or a directory of `.yaml` files, declaring the certificates to keep issued, see [Certificates file](docs/certificates-file.md). |
+| `CERTIFICATES_POLL_INTERVAL` | `30s` | How often the declaration files are checked for a change (a change runs a pass at once). |
 | `GIT_REPOS` | – | Repositories holding compose files, see [Git source](docs/git-source.md). |
 | `GIT_SSH_KEY` / `GIT_SSH_KEY_FILE` | – | Read-only SSH deploy key (**secret**). |
 | `GIT_KNOWN_HOSTS_FILE` | – | `known_hosts` for SSH remotes (required). |
@@ -226,6 +252,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 - [AD CS setup](docs/setup-adcs.md): template, service account, Web Enrollment, Extended Protection.
 - [Infisical setup](docs/setup-infisical.md): machine identity, permissions, application.
+- [Certificates file](docs/certificates-file.md): declare the certificates in a YAML file, like Kubernetes objects.
 - [Git source](docs/git-source.md): issue certificates before the containers exist, from compose files in Git.
 - [Troubleshooting](docs/troubleshooting.md): 401 errors, IIS log codes, networking.
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)

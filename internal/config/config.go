@@ -26,6 +26,10 @@ type Config struct {
 	GitSSHKey     string // default SSH deploy key (content), secret: GIT_SSH_KEY or GIT_SSH_KEY_FILE
 	GitKnownHosts string // known_hosts file, required for SSH remotes
 
+	// Certificates declared in a file or a directory of files (optional), see docs/certificates-file.md.
+	CertificatesPath         string        // CERTIFICATES_PATH
+	CertificatesPollInterval time.Duration // CERTIFICATES_POLL_INTERVAL: how often the files are checked for a change
+
 	// Domains restricts the names deduced from Traefik rules when a container or a service does not
 	// say certweaver.enable. DOMAINS, or GIT_DOMAINS (older name, still read).
 	Domains         []string
@@ -133,6 +137,9 @@ func Load(getenv func(string) string) (*Config, error) {
 		GitPollInterval: dur("GIT_POLL_INTERVAL", "1m"),
 		GitDir:          get("GIT_DIR", "/data/git"),
 		GitComposeFiles: splitList(getenv("GIT_COMPOSE_FILES")),
+
+		CertificatesPath:         get("CERTIFICATES_PATH", ""),
+		CertificatesPollInterval: dur("CERTIFICATES_POLL_INTERVAL", "30s"),
 	}
 	c.Warnings = warnings
 	for _, name := range []string{"STATE_PATH", "ADOPT_EXISTING"} {
@@ -159,8 +166,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 		c.APIEnabled = b
 	}
-	if !c.DockerEnabled && c.GitRepos == "" && !c.APIEnabled {
-		errs = append(errs, errors.New("nothing to watch: DOCKER_ENABLED=false, GIT_REPOS is empty and API_ENABLED is not set"))
+	if !c.DockerEnabled && c.GitRepos == "" && c.CertificatesPath == "" && !c.APIEnabled {
+		errs = append(errs, errors.New("nothing to watch: DOCKER_ENABLED=false, and GIT_REPOS, CERTIFICATES_PATH and API_ENABLED are not set"))
 	}
 	if c.APIEnabled {
 		c.APIListen = get("API_LISTEN", ":8088")

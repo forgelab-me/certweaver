@@ -219,6 +219,19 @@ func TestDockerEnabledByDefaultAndNothingToWatch(t *testing.T) {
 	}
 }
 
+func TestCertificatesPathIsASourceOnItsOwn(t *testing.T) {
+	c, err := Load(env(map[string]string{"DRY_RUN": "true", "DOCKER_ENABLED": "false", "CERTIFICATES_PATH": "/etc/certweaver/certificates.yaml"}))
+	if err != nil {
+		t.Fatalf("a declaration file is enough to watch: %v", err)
+	}
+	if c.CertificatesPath != "/etc/certweaver/certificates.yaml" || c.CertificatesPollInterval != 30*time.Second {
+		t.Fatalf("%+v", c)
+	}
+	if _, err := Load(env(map[string]string{"DRY_RUN": "true", "DOCKER_ENABLED": "false", "CERTIFICATES_PATH": "/x", "CERTIFICATES_POLL_INTERVAL": "soon"})); err == nil {
+		t.Fatal("an invalid poll interval must be refused")
+	}
+}
+
 func TestDomainsAndLegacyGitDomains(t *testing.T) {
 	c, err := Load(env(map[string]string{"DRY_RUN": "true", "DOMAINS": "lab.local,example.lan"}))
 	if err != nil || strings.Join(c.Domains, "|") != "lab.local|example.lan" {

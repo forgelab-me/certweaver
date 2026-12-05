@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-05
+
+### Added
+
+- **Certificates file** (`CERTIFICATES_PATH`): the certificates to keep issued and renewed are declared in a
+  YAML file, or a directory of `.yaml` files, in the manner of Kubernetes objects (`apiVersion: certweaver/v1`,
+  `kind: Certificate`, `metadata.name`, `spec.commonName`, `dnsNames`, `ipAddresses`, `template`, `application`,
+  `keyType`). The file is the whole policy, so it needs no Docker access, no Git client and no SSH key, and it
+  can ship with the stack that runs certweaver. A certificate may carry several names. Unknown fields are
+  refused, a wrong document is reported and skipped without stopping the others, and a change to the file runs
+  a pass within `CERTIFICATES_POLL_INTERVAL` (30 seconds by default). `DOMAINS` does not filter declared names.
+  See [docs/certificates-file.md](docs/certificates-file.md) and [examples/file-source](examples/file-source/).
+- `CERTIFICATES_PATH` alone is a valid setup (with `DOCKER_ENABLED=false`).
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
@@ -125,7 +139,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Multi-arch container image (`linux/amd64`, `linux/arm64`) and compose file with a read-only Docker API
   proxy.
 
-[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/forgelab-me/certweaver/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/forgelab-me/certweaver/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/forgelab-me/certweaver/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/forgelab-me/certweaver/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/forgelab-me/certweaver/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/forgelab-me/certweaver/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/forgelab-me/certweaver/compare/v0.1.1...v0.2.0

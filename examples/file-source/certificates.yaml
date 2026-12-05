@@ -1,0 +1,18 @@
+# The certificates certweaver keeps issued and renewed. See docs/certificates-file.md.
+apiVersion: certweaver/v1
+kind: Certificate
+metadata:
+  name: blog
+spec:
+  commonName: blog.example.lan
+  dnsNames: [www.blog.example.lan]
+---
+apiVersion: certweaver/v1
+kind: Certificate
+metadata:
+  name: shop
+spec:
+  commonName: shop.example.lan
+  # template: WebServer
+  # application: <Cert Manager application UUID>
+  # keyType: ecdsa-p256        # rsa2048 (default) | rsa3072 | ecdsa-p256

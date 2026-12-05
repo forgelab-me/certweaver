@@ -18,6 +18,7 @@ import (
 	"github.com/forgelab-me/certweaver/internal/adcs"
 	"github.com/forgelab-me/certweaver/internal/api"
 	"github.com/forgelab-me/certweaver/internal/config"
+	"github.com/forgelab-me/certweaver/internal/declared"
 	"github.com/forgelab-me/certweaver/internal/dockerwatch"
 	"github.com/forgelab-me/certweaver/internal/infisical"
 	"github.com/forgelab-me/certweaver/internal/labels"
@@ -77,7 +78,12 @@ func main() {
 		}
 		rec.Sources = append(rec.Sources, src)
 	}
-	if len(cfg.Domains) == 0 {
+	var files *declared.Source
+	if cfg.CertificatesPath != "" {
+		files = &declared.Source{Path: cfg.CertificatesPath, Log: log}
+		rec.Sources = append(rec.Sources, files)
+	}
+	if len(cfg.Domains) == 0 && (cfg.DockerEnabled || cfg.GitRepos != "") {
 		log.Warn("DOMAINS is empty: names are not deduced from Traefik rules, " +
 			"only containers and services with certweaver.enable=true get a certificate")
 	}
@@ -130,7 +136,19 @@ func main() {
 			}
 		}()
 	}
-	run(ctx, log, dock, rec, cfg)
+	run(ctx, log, dock, rec, cfg, files)
+}
+
+// gitSources is how many Git repositories are read, for the start-up line.
+func gitSources(cfg *config.Config) int {
+	if cfg.GitRepos == "" {
+		return 0
+	}
+	repos, err := stacks.ParseRepos(cfg.GitRepos)
+	if err != nil {
+		return 0
+	}
+	return len(repos)
 }
 
 func newGitSource(cfg *config.Config, log *slog.Logger) (*stacks.Source, error) {
@@ -194,10 +212,10 @@ func runCheck(cfg *config.Config, verbose bool) int {
 	return 0
 }
 
-func run(ctx context.Context, log *slog.Logger, dock *dockerwatch.Client, rec *reconcile.Reconciler, cfg *config.Config) {
+func run(ctx context.Context, log *slog.Logger, dock *dockerwatch.Client, rec *reconcile.Reconciler, cfg *config.Config, files *declared.Source) {
 	resync := cfg.ResyncInterval
 	log.Info("certweaver started", "version", version, "resync", resync,
-		"docker", dock != nil, "git_sources", len(rec.Sources))
+		"docker", dock != nil, "git_sources", gitSources(cfg), "certificates_path", cfg.CertificatesPath)
 	trigger := make(chan struct{}, 1)
 	poke := func() {
 		select {
@@ -212,10 +230,20 @@ func run(ctx context.Context, log *slog.Logger, dock *dockerwatch.Client, rec *r
 	ticker := time.NewTicker(resync)
 	defer ticker.Stop()
 	var gitTick <-chan time.Time
-	if len(rec.Sources) > 0 {
+	if cfg.GitRepos != "" {
 		t := time.NewTicker(cfg.GitPollInterval)
 		defer t.Stop()
 		gitTick = t.C
+	}
+	// The declaration files are checked often and cheaply (a hash of their content): a change runs a pass
+	// at once, instead of waiting for the next resync.
+	var fileTick <-chan time.Time
+	var fileDigest string
+	if files != nil {
+		fileDigest, _ = files.Digest()
+		t := time.NewTicker(cfg.CertificatesPollInterval)
+		defer t.Stop()
+		fileTick = t.C
 	}
 	poke() // initial pass
 
@@ -232,6 +260,14 @@ func run(ctx context.Context, log *slog.Logger, dock *dockerwatch.Client, rec *r
 			poke()
 		case <-gitTick: // nil channel when there is no Git source: never selected
 			poke()
+		case <-fileTick: // nil channel without CERTIFICATES_PATH: never selected
+			if d, err := files.Digest(); err != nil {
+				log.Warn("certificate files unreadable", "err", err)
+			} else if d != fileDigest {
+				fileDigest = d
+				log.Info("certificate files changed", "path", cfg.CertificatesPath)
+				poke()
+			}
 		case <-debounce:
 			debounce = nil
 			if err := rec.Run(ctx); err != nil {

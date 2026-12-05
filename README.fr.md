@@ -27,7 +27,8 @@ en PEM ou en PFX, quand il en a besoin.
 
 ## Fonctionnalités
 
-- Deux sources, utilisables ensemble ou seules :
+- Trois sources, utilisables ensemble ou seules :
+  - **Un fichier de certificats que vous écrivez**, à la manière des objets Kubernetes (`kind: Certificate`) : la liste fait office de politique, relue dans Git, et certweaver n'a besoin ni d'accès à Docker ni de client Git. Voir [Fichier de certificats](docs/certificates-file.md) (en anglais).
   - **Labels Docker** des conteneurs actifs : `certweaver.enable`, `certweaver.cn`, `certweaver.san`, ou simplement une règle Traefik `Host(...)` pour les domaines listés dans `DOMAINS`.
   - **Fichiers compose dans Git** (clé de déploiement en lecture seule) : le certificat existe *avant* le déploiement, utile pour un conteneur qui a besoin de son certificat pour démarrer. Un certificat par nom, déduit des règles Traefik `Host(...)`. Voir [Source Git](docs/git-source.md) (en anglais).
 - Fonctionne avec l'offre **gratuite d'Infisical** : le connecteur AD CS payant n'est pas nécessaire,
@@ -94,6 +95,29 @@ en PEM ou en PFX, quand il en a besoin.
          certweaver.cn: "monapp.example.lan"
          certweaver.san: "monapp.example.lan,monapp"
    ```
+
+### Depuis un fichier que vous écrivez
+
+Le moyen le plus direct d'avoir un certificat avant l'application : lister les certificats dans un fichier.
+
+```yaml
+apiVersion: certweaver/v1
+kind: Certificate
+metadata:
+  name: blog
+spec:
+  commonName: blog.lab.local
+  dnsNames: [www.blog.lab.local]
+```
+
+```sh
+# .env
+CERTIFICATES_PATH=/etc/certweaver/certificates.yaml   # montez le fichier à cet endroit
+DOCKER_ENABLED=false                                     # rien d'autre à surveiller
+```
+
+Ni socket Docker, ni accès Git, ni clé SSH. Une stack complète est dans [examples/file-source](examples/file-source/) ;
+le format est décrit dans [docs/certificates-file.md](docs/certificates-file.md) (en anglais).
 
 ### Depuis Git (avant que les conteneurs existent)
 
@@ -169,6 +193,8 @@ est renseignée, la variable est utilisée (avec un avertissement).
 | `INFISICAL_APPLICATION_ID` | – | Application Cert Manager par défaut (UUID). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | API Docker (utilisez le proxy : `tcp://socket-proxy:2375`). |
 | `DOCKER_ENABLED` | `true` | `false` pour travailler uniquement depuis Git, sans accès Docker. |
+| `CERTIFICATES_PATH` | – | Fichier, ou dossier de fichiers `.yaml`, déclarant les certificats à maintenir, voir [Fichier de certificats](docs/certificates-file.md). |
+| `CERTIFICATES_POLL_INTERVAL` | `30s` | Fréquence de vérification des fichiers de déclaration (une modification lance une passe aussitôt). |
 | `GIT_REPOS` | – | Dépôts contenant les fichiers compose, voir [Source Git](docs/git-source.md). |
 | `GIT_SSH_KEY` / `GIT_SSH_KEY_FILE` | – | Clé de déploiement SSH en lecture seule (**secret**). |
 | `GIT_KNOWN_HOSTS_FILE` | – | `known_hosts` pour les dépôts SSH (obligatoire). |

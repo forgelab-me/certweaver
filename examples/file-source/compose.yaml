@@ -1,0 +1,34 @@
+# certweaver driven by a file of certificates (docs/certificates-file.md): no Docker socket, no Git
+# access, no API. The file ships with this stack, so changing the list is a commit and a redeploy.
+#
+# The three secrets come from the environment of the deployment (for Wharf, from secrets.refs.yaml next to
+# this file; with plain Docker Compose, from your shell or .env).
+services:
+  certweaver:
+    image: ghcr.io/forgelab-me/certweaver:latest
+    restart: unless-stopped
+    environment:
+      DOCKER_ENABLED: "false"
+      CERTIFICATES_PATH: /etc/certweaver/certificates.yaml
+
+      INFISICAL_URL: https://infisical.example.lan
+      INFISICAL_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+      INFISICAL_CLIENT_SECRET_FILE: /run/secrets/infisical_client_secret
+      INFISICAL_APPLICATION_ID: 00000000-0000-0000-0000-000000000000   # default application
+
+      ADCS_URL: https://ca.example.lan/certsrv
+      ADCS_USERNAME: EXAMPLE\svc-certweaver
+      ADCS_PASSWORD_FILE: /run/secrets/adcs_password
+      ADCS_CA_BUNDLE: /run/secrets/ca_crt
+      ADCS_TEMPLATE: WebServer                                          # default template
+    volumes:
+      - ./certificates.yaml:/etc/certweaver/certificates.yaml:ro
+    secrets: [adcs_password, infisical_client_secret, ca_crt]
+
+secrets:
+  adcs_password:
+    environment: ADCS_PASSWORD
+  infisical_client_secret:
+    environment: INFISICAL_CLIENT_SECRET
+  ca_crt:
+    environment: CA_CRT
