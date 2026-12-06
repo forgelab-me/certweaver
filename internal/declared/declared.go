@@ -73,6 +73,9 @@ func (d document) empty() bool {
 type Source struct {
 	Path string
 	Log  *slog.Logger
+
+	lastCount int // how many certificates the last read found, -1 before the first read
+	read1     bool
 }
 
 func (s *Source) Name() string { return "file" }
@@ -81,7 +84,19 @@ func (s *Source) Name() string { return "file" }
 // error and skipped, and the valid ones are still returned: one typo never stops the others from
 // being issued or renewed.
 func (s *Source) Wanted(_ context.Context) ([]reconcile.Want, error) {
-	return s.read()
+	wants, err := s.read()
+	// Say how many certificates were found whenever that changes (and on the first read): an empty
+	// file, or a directory Docker made in place of a missing file, would otherwise read as "nothing
+	// to do" and be indistinguishable from "everything is up to date".
+	if s.Log != nil && (!s.read1 || s.lastCount != len(wants)) {
+		level := slog.LevelInfo
+		if len(wants) == 0 {
+			level = slog.LevelWarn
+		}
+		s.Log.Log(context.Background(), level, "certificates declared", "path", s.Path, "count", len(wants))
+	}
+	s.read1, s.lastCount = true, len(wants)
+	return wants, err
 }
 
 // Digest changes when a declaration file is added, removed or edited: the caller uses it to run a

@@ -1,6 +1,7 @@
 package declared
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,5 +197,31 @@ func TestAFileTooLargeIsRefused(t *testing.T) {
 	_, err := (&Source{Path: path}).Wanted(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestTheNumberOfCertificatesReadIsLogged(t *testing.T) {
+	var buf strings.Builder
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	dir := t.TempDir()
+	src := &Source{Path: dir, Log: log}
+
+	// a directory with no certificate in it (a missing file mounted as a directory) is said out loud
+	src.Wanted(t.Context())
+	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "count=0") {
+		t.Fatalf("nothing read must be a warning: %q", out)
+	}
+
+	buf.Reset()
+	write(t, dir, "a.yaml", blog+"---\n"+shop)
+	src.Wanted(t.Context())
+	if out := buf.String(); !strings.Contains(out, "level=INFO") || !strings.Contains(out, "count=2") {
+		t.Fatalf("%q", out)
+	}
+
+	buf.Reset()
+	src.Wanted(t.Context()) // same count: no new line on every pass
+	if buf.Len() != 0 {
+		t.Fatalf("an unchanged count must not be logged again: %q", buf.String())
 	}
 }
