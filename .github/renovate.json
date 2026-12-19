@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>forgelab-me/.github"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "packageRules": [
+    {
+      "description": "These modules move together: one pull request instead of one per module",
+      "matchPackageNames": [
+        "github.com/go-git/**",
+        "github.com/pjbgf/**",
+        "golang.org/x/**"
+      ],
+      "groupName": "go-git modules"
+    }
+  ]
+}
