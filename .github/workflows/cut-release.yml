@@ -1,0 +1,51 @@
+# Actions > Cut release > Run workflow.
+# By default this is a DRY RUN: it prints the version, the commits and the release text
+# without changing anything. Untick "Dry run" to publish.
+#
+# Publishing turns "## [Unreleased]" in CHANGELOG.md into "## [X.Y.Z] - date", commits and
+# tags vX.Y.Z, then starts release.yml and docker.yml on that tag (a tag pushed by a
+# workflow with GITHUB_TOKEN does not start other workflows by itself).
+name: Cut release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto = from the feat/fix/security commits)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      version:
+        description: "Explicit version (optional, e.g. 0.7.0). Replaces the bump above."
+        type: string
+        required: false
+      dry-run:
+        description: Dry run (publishes nothing)
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # changelog commit, tag
+  actions: write    # start release.yml and docker.yml on the tag
+  checks: read      # make sure CI is green
+  statuses: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: forgelab-me/.github/actions/release@v1
+        with:
+          bump: ${{ inputs.bump }}
+          version: ${{ inputs.version }}
+          dry-run: ${{ inputs.dry-run }}
+          dispatch: release.yml,docker.yml
+          create-release: "false"   # release.yml creates the GitHub release
